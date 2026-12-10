@@ -57,16 +57,16 @@ CHICKEN_BUY_ITEMS = {
     "cb_200k": {"name": "200K Chicken", "price": 2600000 + 130000},
 }
 
-# لیست فروش چیکن به ما توسط کاربر (مبنای هر 1K = 15,000 تومان + اضافه پله‌به‌پله تا 300K)
+# لیست فروش چیکن به ما توسط کاربر (مبنای هر 1K = 12,000 تومان + افزایش پله‌به‌پله تا 300K)
 CHICKEN_SELL_ITEMS = {
-    "cs_1k": {"name": "1K Chicken", "price": 15000},
-    "cs_15k": {"name": "15K Chicken", "price": 225000 + 15000},
-    "cs_35k": {"name": "35K Chicken", "price": 525000 + 30000},
-    "cs_60k": {"name": "60K Chicken", "price": 900000 + 45000},
-    "cs_100k": {"name": "100K Chicken", "price": 1500000 + 70000},
-    "cs_150k": {"name": "150K Chicken", "price": 2250000 + 100000},
-    "cs_220k": {"name": "220K Chicken", "price": 3300000 + 140000},
-    "cs_300k": {"name": "300K Chicken", "price": 4500000 + 190000},
+    "cs_1k": {"name": "1K Chicken", "price": 12000},                 # 12,000
+    "cs_15k": {"name": "15K Chicken", "price": 180000 + 5000},       # 185,000
+    "cs_35k": {"name": "35K Chicken", "price": 420000},              # 420,000
+    "cs_60k": {"name": "60K Chicken", "price": 720000 + 15000},      # 735,000
+    "cs_100k": {"name": "100K Chicken", "price": 1200000 + 30000},   # 1,230,000
+    "cs_150k": {"name": "150K Chicken", "price": 1800000 + 50000},   # 1,850,000
+    "cs_220k": {"name": "220K Chicken", "price": 2640000 + 80000},   # 2,720,000
+    "cs_300k": {"name": "300K Chicken", "price": 3600000 + 120000},  # 3,720,000
 }
 
 REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG = range(6)
@@ -81,7 +81,6 @@ def validate_pubg_name(name: str):
         return False, "نام اکانت پابجی باید بین ۲ تا ۲۵ کاراکتر باشد. دوباره وارد کنید:"
     if name.isdigit():
         return False, "نام اکانت نمی‌تواند فقط عدد باشد. نام واقعی اکانت خود را وارد کنید:"
-    # جلوگیری از کاراکترهای کنترلی یا کدهای غیرمجاز
     if not re.fullmatch(r"[\w\u0600-\u06FF\s\.\-\_\|]+", name):
         return False, "نام اکانت حاوی کاراکتر نامعتبر است. فقط حروف، اعداد و علائم ساده (مثل _ - .) وارد کنید:"
     return True, name
@@ -310,7 +309,7 @@ async def chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
     await update.message.reply_text(
-        "لیست فروش چیکن به ما (مبنای هر 1K برابر 15,000 تومان + اضافه پله‌به‌پله):",
+        "لیست فروش چیکن به ما (مبنای هر 1K برابر 12,000 تومان + افزایش پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(CHICKEN_SELL_ITEMS, "sell_"),
     )
 
@@ -465,4 +464,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
