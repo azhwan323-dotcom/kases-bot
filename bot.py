@@ -277,18 +277,16 @@ def init_db():
     else:
         c.execute("PRAGMA table_info(users)")
         cols = {r[1] for r in c.fetchall()}
-        if "phone" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN phone TEXT")
-        if "password_hash" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
-        if "is_verified" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
-        if "points" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0")
-        if "referrals" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN referrals INTEGER DEFAULT 0")
-        if "invited_by" not in cols:
-            c.execute("ALTER TABLE users ADD COLUMN invited_by BIGINT")
+        for col, ddl in [
+            ("phone", "ALTER TABLE users ADD COLUMN phone TEXT"),
+            ("password_hash", "ALTER TABLE users ADD COLUMN password_hash TEXT"),
+            ("is_verified", "ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0"),
+            ("points", "ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0"),
+            ("referrals", "ALTER TABLE users ADD COLUMN referrals INTEGER DEFAULT 0"),
+            ("invited_by", "ALTER TABLE users ADD COLUMN invited_by BIGINT"),
+        ]:
+            if col not in cols:
+                c.execute(ddl)
 
     c.execute(
         f"CREATE TABLE IF NOT EXISTS orders ("
@@ -313,6 +311,7 @@ def init_db():
         "welcome_msg": "",
         "banner_msg": "",
         "support_msg": "",
+        "total_merged_accounts": "0",
     }
     for k, v in defaults.items():
         c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -360,6 +359,11 @@ def set_setting(key: str, value: str):
     conn.close()
 
 
+def increment_merged_counter():
+    cur = int(get_setting("total_merged_accounts", "0") or "0")
+    set_setting("total_merged_accounts", str(cur + 1))
+
+
 def get_reward_points(key: str, default_pts: int) -> int:
     if key == "free_uc_60":
         return int(get_setting("free_uc_60_pts", str(default_pts)) or default_pts)
@@ -404,6 +408,34 @@ def get_user_by_phone(phone: str):
     return row
 
 
+def _safe_transfer_user_record(c, old_uid: int, new_uid: int, pubg_name: str, pubg_id: str, phone: str, pw_hash: str, pts: int, refs: int, inviter):
+    if old_uid == new_uid:
+        c.execute(
+            "UPDATE users SET pubg_name=?, pubg_id=?, phone=?, password_hash=?, is_verified=1, "
+            "points=?, referrals=?, invited_by=? WHERE user_id=?",
+            (pubg_name, pubg_id, phone, pw_hash, pts, refs, inviter, new_uid),
+        )
+        return
+    c.execute("UPDATE orders SET user_id = ? WHERE user_id = ?", (new_uid, old_uid))
+    c.execute("UPDATE users SET invited_by = ? WHERE invited_by = ?", (new_uid, old_uid))
+    c.execute("SELECT user_id FROM users WHERE user_id = ?", (new_uid,))
+    exists = c.fetchone() is not None
+    if exists:
+        c.execute(
+            "UPDATE users SET pubg_name=?, pubg_id=?, phone=?, password_hash=?, is_verified=1, "
+            "points=?, referrals=?, invited_by=? WHERE user_id=?",
+            (pubg_name, pubg_id, phone, pw_hash, pts, refs, inviter, new_uid),
+        )
+        c.execute("DELETE FROM users WHERE user_id = ?", (old_uid,))
+    else:
+        c.execute(
+            "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            (new_uid, pubg_name, pubg_id, phone, pw_hash, pts, refs, inviter),
+        )
+        c.execute("DELETE FROM users WHERE user_id = ?", (old_uid,))
+
+
 def complete_user_registration(
     tg_user_id: int,
     phone: str,
@@ -434,21 +466,8 @@ def complete_user_registration(
         merged_pts = old_pts + cur_pts
         merged_refs = old_refs + cur_refs
         final_inviter = old_inviter or inviter_id
-
-        c.execute("DELETE FROM users WHERE user_id = ?", (old_uid,))
-        if current_row:
-            c.execute(
-                "UPDATE users SET pubg_name=?, pubg_id=?, phone=?, password_hash=?, is_verified=1, "
-                "points=?, referrals=?, invited_by=? WHERE user_id=?",
-                (pubg_name, pubg_id, norm_phone, pw_hash, merged_pts, merged_refs, final_inviter, tg_user_id),
-            )
-        else:
-            c.execute(
-                "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
-                "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
-                (tg_user_id, pubg_name, pubg_id, norm_phone, pw_hash, merged_pts, merged_refs, final_inviter),
-            )
-        c.execute("UPDATE orders SET user_id = ? WHERE user_id = ?", (tg_user_id, old_uid))
+        _safe_transfer_user_record(c, old_uid, tg_user_id, pubg_name, pubg_id, norm_phone, pw_hash, merged_pts, merged_refs, final_inviter)
+        increment_merged_counter()
     else:
         existing_inviter = current_row[3] if current_row else None
         was_verified = current_row[4] if current_row else 0
@@ -467,11 +486,7 @@ def complete_user_registration(
                 (tg_user_id, pubg_name, pubg_id, norm_phone, pw_hash, final_inviter),
             )
 
-        if (
-            not was_verified
-            and final_inviter
-            and final_inviter != tg_user_id
-        ):
+        if not was_verified and final_inviter and final_inviter != tg_user_id:
             c.execute("SELECT user_id FROM users WHERE user_id = ?", (final_inviter,))
             if not c.fetchone():
                 c.execute(
@@ -516,26 +531,24 @@ def login_with_phone_and_password(new_tg_uid: int, phone: str, password: str):
         conn.close()
         return False, "رمز عبور اشتباه است! دوباره تلاش کنید:"
 
+    total_pts = pts
+    total_refs = refs
     if old_uid != new_tg_uid:
         c.execute("SELECT COALESCE(points, 0), COALESCE(referrals, 0) FROM users WHERE user_id = ?", (new_tg_uid,))
         cur = c.fetchone()
-        extra_pts = cur[0] if cur else 0
-        extra_refs = cur[1] if cur else 0
-        c.execute("DELETE FROM users WHERE user_id IN (?, ?)", (old_uid, new_tg_uid))
-        c.execute(
-            "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
-            "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
-            (new_tg_uid, pubg_name, pubg_id, norm_phone, stored_hash, pts + extra_pts, refs + extra_refs, inviter),
-        )
-        c.execute("UPDATE orders SET user_id = ? WHERE user_id = ?", (new_tg_uid, old_uid))
+        if cur:
+            total_pts += cur[0]
+            total_refs += cur[1]
+        _safe_transfer_user_record(c, old_uid, new_tg_uid, pubg_name, pubg_id, norm_phone, stored_hash, total_pts, total_refs, inviter)
+        increment_merged_counter()
         conn.commit()
 
     conn.close()
     return True, {
         "pubg_name": pubg_name,
         "pubg_id": pubg_id,
-        "points": pts,
-        "referrals": refs,
+        "points": total_pts,
+        "referrals": total_refs,
         "phone": norm_phone,
     }
 
@@ -1104,10 +1117,21 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     c = conn.cursor()
 
     if data == "adm_1":
-        c.execute("SELECT COUNT(*), COALESCE(SUM(points),0), COALESCE(SUM(referrals),0) FROM users")
-        u_cnt, pts, refs = c.fetchone()
+        c.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN COALESCE(is_verified,0)=1 THEN 1 ELSE 0 END),0), "
+            "COALESCE(SUM(points),0), COALESCE(SUM(referrals),0) FROM users"
+        )
+        u_cnt, v_cnt, pts, refs = c.fetchone()
+        merged = int(get_setting("total_merged_accounts", "0") or "0")
         conn.close()
-        await q.message.reply_text(f"👥 کاربران: {u_cnt}\n⭐ کل امتیازها: {pts}\n🔗 کل دعوت‌ها: {refs}")
+        await q.message.reply_text(
+            f"👥 کل ردیف‌های کاربران: {u_cnt}\n"
+            f"✅ کاربران تاییدشده: {v_cnt}\n"
+            f"🔄 ادغام/انتقال حساب: {merged}\n"
+            f"⭐ کل امتیازها: {pts}\n"
+            f"🔗 کل دعوت‌ها: {refs}"
+        )
         return
     if data == "adm_2":
         c.execute("SELECT status, COUNT(*) FROM orders GROUP BY status")
