@@ -75,7 +75,15 @@ FREE_REWARD_ITEMS = {
     "free_chk_15k": {"name": "15K Chicken رایگان", "points": 30},
 }
 
-REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG = range(6)
+WITHDRAW_TIERS = {
+    "wd_10k": {"name": "برداشت 10,000 تومان", "amount": 10000, "points": 3},
+    "wd_30k": {"name": "برداشت 30,000 تومان", "amount": 30000, "points": 9},
+    "wd_50k": {"name": "برداشت 50,000 تومان", "amount": 50000, "points": 15},
+    "wd_100k": {"name": "برداشت 100,000 تومان", "amount": 100000, "points": 30},
+    "wd_200k": {"name": "برداشت 200,000 تومان", "amount": 200000, "points": 60},
+}
+
+REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG, WITHDRAW_CARD = range(7)
 ADMIN_INPUT = 99
 
 logging.basicConfig(level=logging.INFO)
@@ -103,6 +111,13 @@ def validate_pubg_id(pid: str):
     return True, pid
 
 
+def validate_card_number(card: str):
+    digits = re.sub(r"[\s\-]", "", card.strip())
+    if not digits.isdigit() or len(digits) != 16:
+        return False, "شماره کارت باید دقیقاً ۱۶ رقم باشد. دوباره وارد کنید:"
+    return True, digits
+
+
 def build_two_col_keyboard(items: dict, prefix: str):
     buttons = [
         InlineKeyboardButton(f"{v['name']} | {v['price']:,} ت", callback_data=f"{prefix}{k}")
@@ -118,6 +133,17 @@ def build_free_rewards_keyboard():
             f"{v['name']} ({get_reward_points(k, v['points'])} امتیاز)", callback_data=f"freereq_{k}"
         )
         for k, v in FREE_REWARD_ITEMS.items()
+    ]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(rows)
+
+
+def build_withdraw_keyboard():
+    buttons = [
+        InlineKeyboardButton(
+            f"{v['amount']:,} ت ({v['points']} امتیاز)", callback_data=f"wdreq_{k}"
+        )
+        for k, v in WITHDRAW_TIERS.items()
     ]
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     return InlineKeyboardMarkup(rows)
@@ -151,16 +177,10 @@ def init_db():
     if "points_used" not in order_cols:
         c.execute("ALTER TABLE orders ADD COLUMN points_used INTEGER DEFAULT 0")
 
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS admins ("
-        "user_id INTEGER PRIMARY KEY)"
-    )
+    c.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)")
     c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
 
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS settings ("
-        "key TEXT PRIMARY KEY, value TEXT)"
-    )
+    c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
     defaults = {
         "admin_card": ADMIN_CARD,
         "admin_card_name": ADMIN_CARD_NAME,
@@ -395,6 +415,7 @@ def main_kb():
             ["فروش چیکن به ما", "یوسی و چیکن رایگان"],
             ["بنر تبلیغاتی", "موجودی امتیاز"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
+            ["درآمدزایی"],
         ],
         resize_keyboard=True,
     )
@@ -517,6 +538,119 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(base_text, reply_markup=main_kb())
     if kb:
         await update.message.reply_text("کلیدهای شیشه‌ای:", reply_markup=kb)
+    return ConversationHandler.END
+
+
+async def income_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_maintenance_and_join(update, context):
+        return
+    uid = update.effective_user.id
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
+    user = get_user(uid)
+    points = user[2]
+    referrals = user[3]
+    ref_link = get_referral_link(uid)
+    ref_pts = get_setting("ref_points", "1")
+    text = (
+        "💰 بخش درآمدزایی با دعوت دوستان\n\n"
+        f"⭐ امتیاز فعلی شما: {points} امتیاز\n"
+        f"👥 تعداد دعوت‌های موفق: {referrals} نفر\n"
+        f"🎯 نرخ دعوت: هر دعوت موفق = {ref_pts} امتیاز\n\n"
+        "📊 جدول تبدیل امتیاز به پول نقد:\n"
+        "• 10,000 تومان = 3 امتیاز\n"
+        "• 30,000 تومان = 9 امتیاز\n"
+        "• 50,000 تومان = 15 امتیاز\n"
+        "• 100,000 تومان = 30 امتیاز\n"
+        "• 200,000 تومان = 60 امتیاز\n\n"
+        f"🔗 لینک دعوت اختصاصی شما:\n{ref_link}\n\n"
+        "برای درخواست برداشت نقدی، پله مورد نظر را انتخاب کنید:"
+    )
+    await update.message.reply_text(text, reply_markup=build_withdraw_keyboard())
+
+
+async def withdraw_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    key = q.data.replace("wdreq_", "")
+    tier = WITHDRAW_TIERS.get(key)
+    if not tier:
+        return ConversationHandler.END
+
+    uid = update.effective_user.id
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
+    user = get_user(uid)
+    needed = tier["points"]
+    if user[2] < needed:
+        await q.message.reply_text(
+            f"امتیاز شما برای {tier['name']} کافی نیست!\n"
+            f"امتیاز مورد نیاز: {needed} امتیاز\n"
+            f"امتیاز فعلی شما: {user[2]} امتیاز"
+        )
+        return ConversationHandler.END
+
+    context.user_data["pending_withdraw"] = tier
+    await q.message.reply_text(
+        f"درخواست {tier['name']} ({needed} امتیاز)\n"
+        f"لطفاً شماره کارت بانکی ۱۶ رقمی خود را بفرستید (یا /cancel):",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    return WITHDRAW_CARD
+
+
+async def withdraw_card_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ok, card = validate_card_number(update.message.text or "")
+    if not ok:
+        await update.message.reply_text(card)
+        return WITHDRAW_CARD
+
+    tier = context.user_data.pop("pending_withdraw", None)
+    if not tier:
+        await update.message.reply_text("نشست برداشت منقضی شد.", reply_markup=main_kb())
+        return ConversationHandler.END
+
+    uid = update.effective_user.id
+    needed = tier["points"]
+    if not spend_points(uid, needed):
+        await update.message.reply_text(
+            "امتیاز شما در لحظه ثبت درخواست کافی نبود.",
+            reply_markup=main_kb(),
+        )
+        return ConversationHandler.END
+
+    user = get_user(uid)
+    oid = create_order(
+        uid,
+        "درآمدزایی / برداشت",
+        tier["name"],
+        tier["amount"],
+        user_card=card,
+        points_used=needed,
+    )
+    kb = [
+        [
+            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_wd_{oid}"),
+            InlineKeyboardButton("رد کردن", callback_data=f"reject_wd_{oid}"),
+        ]
+    ]
+    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
+    upid = user[1] if user and user[1] else "ثبت‌نشده"
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=(
+            f"💸 درخواست درآمدزایی #{oid}\n"
+            f"مبلغ: {tier['amount']:,} تومان\n"
+            f"امتیاز کسرشده: {needed} امتیاز\n"
+            f"شماره کارت: {card}\n"
+            f"کاربر: {uname} ({upid})\n"
+            f"آیدی تلگرام: {uid}"
+        ),
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+    await update.message.reply_text(
+        f"✅ درخواست برداشت {tier['amount']:,} تومان ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\n"
+        f"کد پیگیری: #{oid}",
+        reply_markup=main_kb(),
+    )
     return ConversationHandler.END
 
 
@@ -1118,6 +1252,15 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"تاریخ: {dt}\n"
                 f"کد پیگیری: #{oid}"
             )
+        elif ocat == "wd":
+            msg = (
+                f"مبلغ درآمدزایی به کارت شما واریز شد.\n"
+                f"مبلغ: {price:,} تومان\n"
+                f"شماره کارت: {user_card}\n"
+                f"امتیاز مصرف‌شده: {points_used}\n"
+                f"تاریخ: {dt}\n"
+                f"کد پیگیری: #{oid}"
+            )
         else:
             msg = (
                 f"مبلغ فروش چیکن واریز شد.\n"
@@ -1134,7 +1277,7 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text(text=(q.message.text or "") + f"\n\n✅ تایید شد ({dt})")
     else:
         set_status(oid, "rejected")
-        if ocat == "free" and points_used > 0:
+        if ocat in ("free", "wd") and points_used > 0:
             refund_points(uid, points_used)
             await context.bot.send_message(
                 chat_id=uid,
@@ -1169,6 +1312,7 @@ async def support_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("adm_action", None)
+    context.user_data.pop("pending_withdraw", None)
     await update.message.reply_text("لغو شد.", reply_markup=main_kb())
     return ConversationHandler.END
 
@@ -1183,6 +1327,7 @@ def main():
             MessageHandler(filters.Regex("^پروفایل من / ویرایش$"), edit_profile),
             CallbackQueryHandler(buy_select, pattern="^buy_"),
             CallbackQueryHandler(sell_select, pattern="^sell_"),
+            CallbackQueryHandler(withdraw_select, pattern="^wdreq_"),
             MessageHandler(filters.Regex("^پشتیبانی$"), support_start),
         ],
         states={
@@ -1192,6 +1337,7 @@ def main():
             SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, sell_card)],
             SELL_VIDEO: [MessageHandler(filters.VIDEO, sell_video)],
             SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_recv)],
+            WITHDRAW_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, withdraw_card_recv)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
     )
@@ -1203,6 +1349,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
     app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
     app.add_handler(MessageHandler(filters.Regex("^یوسی و چیکن رایگان$"), free_rewards_menu))
+    app.add_handler(MessageHandler(filters.Regex("^درآمدزایی$"), income_menu))
     app.add_handler(MessageHandler(filters.Regex("^بنر تبلیغاتی$"), referral_banner))
     app.add_handler(MessageHandler(filters.Regex("^موجودی امتیاز$"), points_balance))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.VIDEO) & ~filters.COMMAND, admin_input_handler))
