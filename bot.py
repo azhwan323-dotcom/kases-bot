@@ -18,7 +18,6 @@ from telegram.ext import (
     filters,
 )
 
-# ================= تنظیمات اصلی ربات =================
 BOT_TOKEN = "8674486570:AAEM0zUhM7xNcMRCQ6pK-Yu2Ae22TsUCK1w"
 ADMIN_ID = 8218445560
 
@@ -26,7 +25,6 @@ ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
 ADMIN_PUBG_ID = "52192704109"
 
-# ================= لیست قیمت‌ها =================
 UC_ITEMS = {
     "uc_60": {"name": "۶۰ یوسی", "price": 297000},
     "uc_120": {"name": "۱۲۰ یوسی", "price": 594000},
@@ -582,4 +580,9 @@ def main():
             WAITING_RECEIPT: [MessageHandler(filters.PHOTO, receive_receipt_photo)],
             SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sell_card)],
             SELL_VIDEO: [MessageHandler(filters.VIDEO, receive_sell_video)],
-            SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_rece
+            SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_receive)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+    )
+
+    app.add_handler(conv_han
