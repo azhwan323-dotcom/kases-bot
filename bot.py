@@ -8,7 +8,6 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    WebAppInfo,
 )
 from telegram.ext import (
     Application,
@@ -21,9 +20,8 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8"
-BOT_USERNAME = "Cases_Ai_1_bot"
+BOT_USERNAME = "CASES_US_BOT"
 ADMIN_ID = 8218445560
-MINI_APP_URL = "[https://azhwan323-dotcom.github.io/kases-bot/](https://azhwan323-dotcom.github.io/kases-bot/)"
 
 ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
@@ -290,7 +288,6 @@ def main_kb():
             ["خرید یوسی", "خرید چیکن"],
             ["فروش چیکن به ما", "یوسی و چیکن رایگان"],
             ["بنر تبلیغاتی", "موجودی امتیاز"],
-            ["مینی‌اپ هوشمند"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
         ],
         resize_keyboard=True,
@@ -477,26 +474,6 @@ async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     await q.message.reply_text(
         f"✅ درخواست {item['name']} ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\n"
         f"کد پیگیری: #{oid}"
-    )
-
-
-async def open_mini_app(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not get_user(update.effective_user.id):
-        return await start(update, context)
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "🚀 ورود به مینی‌اپ هوشمند کاسس",
-                    web_app=WebAppInfo(url=MINI_APP_URL),
-                )
-            ]
-        ]
-    )
-    await update.message.reply_text(
-        "✨ مینی‌اپ هوشمند کاسس (Cases)\n"
-        "برای باز کردن محیط گرافیکی هوشمند، روی دکمه زیر بزنید:",
-        reply_markup=kb,
     )
 
 
@@ -744,7 +721,6 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^یوسی و چیکن رایگان$"), free_rewards_menu))
     app.add_handler(MessageHandler(filters.Regex("^بنر تبلیغاتی$"), referral_banner))
     app.add_handler(MessageHandler(filters.Regex("^موجودی امتیاز$"), points_balance))
-    app.add_handler(MessageHandler(filters.Regex("^مینی‌اپ هوشمند$"), open_mini_app))
     app.add_handler(CallbackQueryHandler(free_reward_request, pattern="^freereq_"))
     app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(approve|reject)_"))
 
