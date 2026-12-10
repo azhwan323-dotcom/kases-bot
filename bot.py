@@ -167,38 +167,51 @@ def get_user(user_id):
     return row
 
 
-def save_user(user_id, pubg_name, pubg_id, invited_by=None):
+def ensure_user_exists(user_id: int, default_name: str = "کاربر جدید"):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
-    existing = get_user(user_id)
-    if existing:
-        final_inviter = existing[4] if existing[4] is not None else invited_by
+    c.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+    exists = c.fetchone() is not None
+    if not exists:
         c.execute(
-            "UPDATE users SET pubg_name = ?, pubg_id = ?, invited_by = ? WHERE user_id = ?",
-            (pubg_name, pubg_id, final_inviter, user_id),
+            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
+            "VALUES (?, ?, '', 0, 0, NULL)",
+            (user_id, default_name),
         )
         conn.commit()
-        conn.close()
-        return False
-    c.execute(
-        "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
-        "VALUES (?, ?, ?, 0, 0, ?)",
-        (user_id, pubg_name, pubg_id, invited_by),
-    )
-    conn.commit()
     conn.close()
-    return True
+    return not exists
 
 
-def award_referral_point(inviter_id: int, new_user_id: int):
+def register_referral_on_start(new_user_id: int, new_user_name: str, inviter_id: int) -> bool:
     if not inviter_id or inviter_id == new_user_id:
         return False
+
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
+
     c.execute("SELECT user_id FROM users WHERE user_id = ?", (inviter_id,))
     if not c.fetchone():
         conn.close()
         return False
+
+    c.execute("SELECT invited_by FROM users WHERE user_id = ?", (new_user_id,))
+    row = c.fetchone()
+    if row is None:
+        c.execute(
+            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
+            "VALUES (?, ?, '', 0, 0, ?)",
+            (new_user_id, new_user_name, inviter_id),
+        )
+    elif row[0] is not None:
+        conn.close()
+        return False
+    else:
+        c.execute(
+            "UPDATE users SET invited_by = ? WHERE user_id = ?",
+            (inviter_id, new_user_id),
+        )
+
     c.execute(
         "UPDATE users SET points = COALESCE(points, 0) + 1, "
         "referrals = COALESCE(referrals, 0) + 1 WHERE user_id = ?",
@@ -207,6 +220,25 @@ def award_referral_point(inviter_id: int, new_user_id: int):
     conn.commit()
     conn.close()
     return True
+
+
+def update_user_pubg_profile(user_id: int, pubg_name: str, pubg_id: str, fallback_name: str):
+    conn = sqlite3.connect("kases_bot.db")
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+    if c.fetchone():
+        c.execute(
+            "UPDATE users SET pubg_name = ?, pubg_id = ? WHERE user_id = ?",
+            (pubg_name, pubg_id, user_id),
+        )
+    else:
+        c.execute(
+            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
+            "VALUES (?, ?, ?, 0, 0, NULL)",
+            (user_id, pubg_name or fallback_name, pubg_id),
+        )
+    conn.commit()
+    conn.close()
 
 
 def spend_points(user_id: int, amount: int) -> bool:
@@ -295,28 +327,48 @@ def main_kb():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args or []
-    for arg in args:
+    tg_user = update.effective_user
+    uid = tg_user.id
+    display_name = tg_user.full_name or "کاربر جدید"
+
+    inviter_id = None
+    for arg in (context.args or []):
         if arg.startswith("ref_"):
             raw_id = arg.replace("ref_", "", 1)
             if raw_id.isdigit():
-                inviter_id = int(raw_id)
-                if inviter_id != update.effective_user.id:
-                    context.user_data["pending_inviter"] = inviter_id
+                candidate = int(raw_id)
+                if candidate != uid:
+                    inviter_id = candidate
+                    break
 
-    user = get_user(update.effective_user.id)
-    if user:
-        await update.message.reply_text(
-            f"سلام {user[0]} عزیز! به ربات کاسس خوش آمدید.\nآیدی پابجی: {user[1]}",
-            reply_markup=main_kb(),
-        )
-        return ConversationHandler.END
+    referral_counted = False
+    if inviter_id:
+        referral_counted = register_referral_on_start(uid, display_name, inviter_id)
+        if referral_counted:
+            try:
+                await context.bot.send_message(
+                    chat_id=inviter_id,
+                    text=(
+                        f"🎉 تبریک! کاربر «{display_name}» با لینک دعوت اختصاصی شما وارد ربات شد.\n"
+                        f"⭐ ۱ امتیاز به موجودی شما اضافه شد."
+                    ),
+                )
+            except Exception:
+                pass
+    else:
+        ensure_user_exists(uid, display_name)
 
+    user = get_user(uid)
+    pubg_name = user[0] if user and user[0] else display_name
+    pubg_id = user[1] if user and user[1] else "ثبت‌نشده"
+
+    extra_note = "\n✅ دعوت شما ثبت شد و ۱ امتیاز به دعوت‌کننده داده شد." if referral_counted else ""
     await update.message.reply_text(
-        "سلام! به ربات کاسس خوش آمدید.\nلطفاً نام اکانت پابجی خود را وارد کنید:",
-        reply_markup=ReplyKeyboardRemove(),
+        f"سلام {pubg_name} عزیز! به ربات کاسس خوش آمدید.{extra_note}\n"
+        f"آیدی پابجی: {pubg_id}",
+        reply_markup=main_kb(),
     )
-    return REG_NAME
+    return ConversationHandler.END
 
 
 async def reg_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -335,26 +387,13 @@ async def reg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(result)
         return REG_PUBG_ID
 
-    uid = update.effective_user.id
+    tg_user = update.effective_user
+    uid = tg_user.id
     name = context.user_data["pubg_name"]
-    inviter_id = context.user_data.pop("pending_inviter", None)
-    is_new_user = save_user(uid, name, result, invited_by=inviter_id)
-
-    if is_new_user and inviter_id:
-        if award_referral_point(inviter_id, uid):
-            try:
-                await context.bot.send_message(
-                    chat_id=inviter_id,
-                    text=(
-                        f"تبریک! کاربر {name} با لینک دعوت اختصاصی شما وارد ربات شد و ثبت‌نام کرد.\n"
-                        f"۱ امتیاز به موجودی شما اضافه شد."
-                    ),
-                )
-            except Exception:
-                pass
+    update_user_pubg_profile(uid, name, result, tg_user.full_name or "کاربر")
 
     await update.message.reply_text(
-        f"ثبت‌نام با موفقیت انجام شد.\nنام اکانت: {name}\nآیدی عددی: {result}",
+        f"پروفایل با موفقیت ذخیره شد.\nنام اکانت: {name}\nآیدی عددی: {result}",
         reply_markup=main_kb(),
     )
     return ConversationHandler.END
@@ -370,8 +409,7 @@ async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    if not get_user(uid):
-        return await start(update, context)
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     ref_link = get_referral_link(uid)
     banner_text = (
         "🔥 فروشگاه هوشمند پابجی موبایل | کاسس (Cases) 🔥\n\n"
@@ -380,7 +418,7 @@ async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🎁 دریافت یوسی و چیکن رایگان با جمع‌آوری امتیاز!\n"
         "• 60 UC رایگان = ۲۶ امتیاز\n"
         "• هر 1K چیکن رایگان = ۲ امتیاز\n"
-        "• به ازای هر دعوت موفق = ۱ امتیاز\n\n"
+        "• به ازای هر ورود با لینک دعوت شما = ۱ امتیاز\n\n"
         f"🔗 لینک دعوت اختصاصی شما:\n{ref_link}"
     )
     await update.message.reply_text(banner_text, reply_markup=main_kb())
@@ -388,9 +426,8 @@ async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def points_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
-    if not user:
-        return await start(update, context)
     points = user[2]
     referrals = user[3]
     ref_link = get_referral_link(uid)
@@ -405,9 +442,8 @@ async def points_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def free_rewards_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
-    if not user:
-        return await start(update, context)
     await update.message.reply_text(
         f"🎁 بخش یوسی و چیکن رایگان\n"
         f"⭐ امتیاز فعلی شما: {user[2]} امتیاز\n"
@@ -427,10 +463,8 @@ async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     uid = update.effective_user.id
+    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
-    if not user:
-        await q.message.reply_text("ابتدا با /start ثبت‌نام کنید.")
-        return
 
     needed = item["points"]
     if user[2] < needed:
@@ -459,13 +493,14 @@ async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE
             InlineKeyboardButton("رد کردن", callback_data=f"reject_free_{oid}"),
         ]
     ]
+    pubg_info = f"{user[0] or 'بدون نام'} | آیدی پابجی: {user[1] or 'ثبت‌نشده'}"
     await context.bot.send_message(
         chat_id=ADMIN_ID,
         text=(
             f"🎁 درخواست جایزه رایگان #{oid}\n"
             f"آیتم: {item['name']}\n"
             f"امتیاز کسرشده: {needed} امتیاز\n"
-            f"کاربر: {user[0]} | آیدی پابجی: {user[1]}\n"
+            f"کاربر: {pubg_info}\n"
             f"آیدی تلگرام: {uid}\n"
             f"لطفاً آیتم را در بازی ارسال و ثبت کنید:"
         ),
@@ -478,8 +513,7 @@ async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not get_user(update.effective_user.id):
-        return await start(update, context)
+    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
     await update.message.reply_text(
         "لیست پک‌های یوسی (قیمت‌ها با احتساب سود پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(UC_ITEMS, "buy_"),
@@ -487,8 +521,7 @@ async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not get_user(update.effective_user.id):
-        return await start(update, context)
+    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
     await update.message.reply_text(
         "لیست خرید چیکن (مبنای هر 1K برابر 13,000 تومان + سود پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(CHICKEN_BUY_ITEMS, "buy_"),
@@ -531,13 +564,15 @@ async def receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("رد کردن", callback_data=f"reject_buy_{oid}"),
         ]
     ]
+    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
+    upid = user[1] if user and user[1] else "ثبت‌نشده"
     await context.bot.send_photo(
         chat_id=ADMIN_ID,
         photo=update.message.photo[-1].file_id,
         caption=(
             f"سفارش #{oid} ({p['order_type']})\n"
             f"آیتم: {p['item_name']} - {p['price']:,} ت\n"
-            f"کاربر: {user[0]} ({user[1]})\n"
+            f"کاربر: {uname} ({upid})\n"
             f"آیدی تلگرام: {uid}"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
@@ -547,8 +582,7 @@ async def receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not get_user(update.effective_user.id):
-        return await start(update, context)
+    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
     await update.message.reply_text(
         "لیست فروش چیکن به ما (مبنای هر 1K برابر 12,000 تومان + افزایش پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(CHICKEN_SELL_ITEMS, "sell_"),
@@ -593,6 +627,8 @@ async def sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("رد کردن", callback_data=f"reject_sell_{oid}"),
         ]
     ]
+    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
+    upid = user[1] if user and user[1] else "ثبت‌نشده"
     await context.bot.send_video(
         chat_id=ADMIN_ID,
         video=update.message.video.file_id,
@@ -600,7 +636,7 @@ async def sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"فروش چیکن #{oid}\n"
             f"آیتم: {p['item_name']} - {p['price']:,} ت\n"
             f"کارت: {p['user_card']}\n"
-            f"کاربر: {user[0]} ({user[1]})"
+            f"کاربر: {uname} ({upid})"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
     )
