@@ -76,6 +76,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 
+
 def init_db():
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
@@ -100,6 +101,7 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 def get_user(user_id):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
@@ -107,6 +109,7 @@ def get_user(user_id):
     row = c.fetchone()
     conn.close()
     return row
+
 
 def save_user(user_id, pubg_name, pubg_id):
     conn = sqlite3.connect("kases_bot.db")
@@ -117,6 +120,7 @@ def save_user(user_id, pubg_name, pubg_id):
     )
     conn.commit()
     conn.close()
+
 
 def create_order(user_id, order_type, item_name, price, user_card=""):
     conn = sqlite3.connect("kases_bot.db")
@@ -130,6 +134,7 @@ def create_order(user_id, order_type, item_name, price, user_card=""):
     conn.close()
     return order_id
 
+
 def get_order(order_id):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
@@ -138,6 +143,7 @@ def get_order(order_id):
     conn.close()
     return row
 
+
 def update_order_status(order_id, status):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
@@ -145,9 +151,11 @@ def update_order_status(order_id, status):
     conn.commit()
     conn.close()
 
+
 def get_jalali_date():
     now = jdatetime.datetime.now()
     return now.strftime("%Y/%m/%d - %H:%M")
+
 
 def main_menu_keyboard():
     keyboard = [
@@ -156,6 +164,7 @@ def main_menu_keyboard():
         ["👤 پروفایل من / ویرایش", "🎧 پشتیبانی"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -179,12 +188,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return REG_NAME
 
+
 async def register_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["pubg_name"] = update.message.text.strip()
     await update.message.reply_text(
         "عالی! حالا لطفاً **آیدی عددی پابجی (Pubg ID)** خود را وارد کنید:"
     )
     return REG_PUBG_ID
+
 
 async def register_pubg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pubg_id = update.message.text.strip()
@@ -204,12 +215,14 @@ async def register_pubg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return ConversationHandler.END
 
+
 async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "برای ویرایش اطلاعات، لطفاً **نام جدید اکانت پابجی** خود را وارد کنید:",
         reply_markup=ReplyKeyboardRemove(),
     )
     return REG_NAME
+
 
 async def show_uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
@@ -232,6 +245,7 @@ async def show_uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
     )
 
+
 async def show_chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
@@ -246,6 +260,7 @@ async def show_chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TY
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="Markdown",
     )
+
 
 async def handle_buy_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -276,6 +291,7 @@ async def handle_buy_selection(update: Update, context: ContextTypes.DEFAULT_TYP
     )
     await query.message.reply_text(text, parse_mode="Markdown")
     return WAITING_RECEIPT
+
 
 async def receive_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.photo:
@@ -323,6 +339,7 @@ async def receive_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TY
     )
     return ConversationHandler.END
 
+
 async def show_chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
@@ -338,6 +355,7 @@ async def show_chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_T
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="Markdown",
     )
+
 
 async def handle_sell_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -357,6 +375,7 @@ async def handle_sell_selection(update: Update, context: ContextTypes.DEFAULT_TY
     )
     return SELL_CARD
 
+
 async def receive_sell_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     card = update.message.text.strip()
     context.user_data["pending_sell"]["user_card"] = card
@@ -372,6 +391,7 @@ async def receive_sell_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
     )
     return SELL_VIDEO
+
 
 async def receive_sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.video:
@@ -422,6 +442,7 @@ async def receive_sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
         reply_markup=main_menu_keyboard(),
     )
     return ConversationHandler.END
+
 
 async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -485,6 +506,7 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
 
+
 async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🎧 **پشتیبانی ربات کاسِس**\n"
@@ -494,6 +516,7 @@ async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
     )
     return SUPPORT_MSG
+
 
 async def support_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -514,6 +537,7 @@ async def support_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return ConversationHandler.END
 
+
 async def admin_reply_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID or not update.message.reply_to_message:
         return
@@ -532,11 +556,13 @@ async def admin_reply_support(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception as e:
             await update.message.reply_text(f"❌ خطا در ارسال پاسخ: {e}")
 
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "عملیات لغو شد.", reply_markup=main_menu_keyboard()
     )
     return ConversationHandler.END
+
 
 def main():
     init_db()
@@ -556,6 +582,4 @@ def main():
             WAITING_RECEIPT: [MessageHandler(filters.PHOTO, receive_receipt_photo)],
             SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sell_card)],
             SELL_VIDEO: [MessageHandler(filters.VIDEO, receive_sell_video)],
-            SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_receive)],
-        },
-        
+            SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_rece
