@@ -1,4 +1,5 @@
 import logging
+import re
 import sqlite3
 import jdatetime
 from telegram import (
@@ -25,26 +26,86 @@ ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
 ADMIN_PUBG_ID = "52192704109"
 
+# لیست خرید یوسی (قیمت پایه از عکس * 1000 + سود پله‌به‌پله)
 UC_ITEMS = {
-    "uc_60": {"name": "60 UC", "price": 297000},
-    "uc_180": {"name": "180 UC", "price": 891000},
-    "uc_325": {"name": "325 UC", "price": 1515000},
-    "uc_660": {"name": "660 UC", "price": 2985000},
+    "uc_60": {"name": "60 UC", "price": 292000 + 5000},
+    "uc_120": {"name": "120 UC", "price": 584000 + 15000},
+    "uc_180": {"name": "180 UC", "price": 876000 + 35000},
+    "uc_240": {"name": "240 UC", "price": 1168000 + 50000},
+    "uc_325": {"name": "325 UC", "price": 1490000 + 70000},
+    "uc_385": {"name": "385 UC", "price": 1780000 + 85000},
+    "uc_660": {"name": "660 UC", "price": 2950000 + 120000},
+    "uc_720": {"name": "720 UC", "price": 3245000 + 140000},
+    "uc_985": {"name": "985 UC", "price": 4440000 + 180000},
+    "uc_1320": {"name": "1320 UC", "price": 5900000 + 230000},
+    "uc_1800": {"name": "1800 UC", "price": 7490000 + 290000},
+    "uc_2460": {"name": "2460 UC", "price": 10440000 + 380000},
+    "uc_3850": {"name": "3850 UC", "price": 14790000 + 520000},
+    "uc_5650": {"name": "5650 UC", "price": 22280000 + 750000},
+    "uc_8100": {"name": "8100 UC", "price": 29260000 + 950000},
+    "uc_16200": {"name": "16200 UC", "price": 58520000 + 1800000},
 }
 
+# لیست خرید چیکن توسط کاربر (مبنای هر 1K = 13,000 تومان + سود پلکانی تا 200K)
 CHICKEN_BUY_ITEMS = {
-    "cb_1k": {"name": "1K Chicken", "price": 15000},
-    "cb_10k": {"name": "10K Chicken", "price": 150000},
+    "cb_1k": {"name": "1K Chicken", "price": 13000 + 2000},
+    "cb_15k": {"name": "15K Chicken", "price": 195000 + 15000},
+    "cb_35k": {"name": "35K Chicken", "price": 455000 + 30000},
+    "cb_60k": {"name": "60K Chicken", "price": 780000 + 45000},
+    "cb_100k": {"name": "100K Chicken", "price": 1300000 + 70000},
+    "cb_150k": {"name": "150K Chicken", "price": 1950000 + 100000},
+    "cb_200k": {"name": "200K Chicken", "price": 2600000 + 130000},
 }
 
+# لیست فروش چیکن به ما توسط کاربر (مبنای هر 1K = 15,000 تومان + اضافه پله‌به‌پله تا 300K)
 CHICKEN_SELL_ITEMS = {
-    "cs_1k": {"name": "1K Chicken", "price": 12000},
-    "cs_5k": {"name": "5K Chicken", "price": 60000},
+    "cs_1k": {"name": "1K Chicken", "price": 15000},
+    "cs_15k": {"name": "15K Chicken", "price": 225000 + 15000},
+    "cs_35k": {"name": "35K Chicken", "price": 525000 + 30000},
+    "cs_60k": {"name": "60K Chicken", "price": 900000 + 45000},
+    "cs_100k": {"name": "100K Chicken", "price": 1500000 + 70000},
+    "cs_150k": {"name": "150K Chicken", "price": 2250000 + 100000},
+    "cs_220k": {"name": "220K Chicken", "price": 3300000 + 140000},
+    "cs_300k": {"name": "300K Chicken", "price": 4500000 + 190000},
 }
 
 REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG = range(6)
 
 logging.basicConfig(level=logging.INFO)
+
+
+def validate_pubg_name(name: str):
+    """بررسی صحت نام اکانت پابجی."""
+    name = " ".join(name.strip().split())
+    if len(name) < 2 or len(name) > 25:
+        return False, "نام اکانت پابجی باید بین ۲ تا ۲۵ کاراکتر باشد. دوباره وارد کنید:"
+    if name.isdigit():
+        return False, "نام اکانت نمی‌تواند فقط عدد باشد. نام واقعی اکانت خود را وارد کنید:"
+    # جلوگیری از کاراکترهای کنترلی یا کدهای غیرمجاز
+    if not re.fullmatch(r"[\w\u0600-\u06FF\s\.\-\_\|]+", name):
+        return False, "نام اکانت حاوی کاراکتر نامعتبر است. فقط حروف، اعداد و علائم ساده (مثل _ - .) وارد کنید:"
+    return True, name
+
+
+def validate_pubg_id(pid: str):
+    """بررسی صحت آیدی عددی اکانت پابجی."""
+    pid = pid.strip()
+    if not pid.isdigit():
+        return False, "آیدی عددی پابجی باید فقط شامل رقم (0 تا 9) باشد. دوباره وارد کنید:"
+    if len(pid) < 7 or len(pid) > 12:
+        return False, "آیدی عددی پابجی معمولاً بین ۷ تا ۱۲ رقم است. آیدی خود را بررسی و دوباره وارد کنید:"
+    if len(set(pid)) == 1:
+        return False, "این آیدی عددی معتبر به نظر نمی‌رسد. آیدی عددی واقعی اکانت پابجی خود را وارد کنید:"
+    return True, pid
+
+
+def build_two_col_keyboard(items: dict, prefix: str):
+    buttons = [
+        InlineKeyboardButton(f"{v['name']} | {v['price']:,} ت", callback_data=f"{prefix}{k}")
+        for k, v in items.items()
+    ]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(rows)
 
 
 def init_db():
@@ -145,20 +206,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reg_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["pubg_name"] = update.message.text.strip()
-    await update.message.reply_text("حالا آیدی عددی پابجی خود را وارد کنید:")
+    ok, result = validate_pubg_name(update.message.text)
+    if not ok:
+        await update.message.reply_text(result)
+        return REG_NAME
+    context.user_data["pubg_name"] = result
+    await update.message.reply_text("عالیه! حالا آیدی عددی پابجی خود را وارد کنید:")
     return REG_PUBG_ID
 
 
 async def reg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pid = update.message.text.strip()
-    if not pid.isdigit():
-        await update.message.reply_text("آیدی پابجی باید فقط عدد باشد. دوباره وارد کنید:")
+    ok, result = validate_pubg_id(update.message.text)
+    if not ok:
+        await update.message.reply_text(result)
         return REG_PUBG_ID
     name = context.user_data["pubg_name"]
-    save_user(update.effective_user.id, name, pid)
+    save_user(update.effective_user.id, name, result)
     await update.message.reply_text(
-        f"ثبت‌نام انجام شد.\nنام: {name}\nآیدی: {pid}",
+        f"ثبت‌نام با موفقیت انجام شد.\nنام اکانت: {name}\nآیدی عددی: {result}",
         reply_markup=main_kb(),
     )
     return ConversationHandler.END
@@ -175,21 +240,19 @@ async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
-    rows = [
-        [InlineKeyboardButton(f"{v['name']} - {v['price']:,} ت", callback_data=f"buy_{k}")]
-        for k, v in UC_ITEMS.items()
-    ]
-    await update.message.reply_text("لیست یوسی:", reply_markup=InlineKeyboardMarkup(rows))
+    await update.message.reply_text(
+        "لیست پک‌های یوسی (قیمت‌ها با احتساب سود پله‌به‌پله):",
+        reply_markup=build_two_col_keyboard(UC_ITEMS, "buy_"),
+    )
 
 
 async def chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
-    rows = [
-        [InlineKeyboardButton(f"{v['name']} - {v['price']:,} ت", callback_data=f"buy_{k}")]
-        for k, v in CHICKEN_BUY_ITEMS.items()
-    ]
-    await update.message.reply_text("خرید چیکن:", reply_markup=InlineKeyboardMarkup(rows))
+    await update.message.reply_text(
+        "لیست خرید چیکن (مبنای هر 1K برابر 13,000 تومان + سود پله‌به‌پله):",
+        reply_markup=build_two_col_keyboard(CHICKEN_BUY_ITEMS, "buy_"),
+    )
 
 
 async def buy_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -246,11 +309,10 @@ async def receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user(update.effective_user.id):
         return await start(update, context)
-    rows = [
-        [InlineKeyboardButton(f"{v['name']} - {v['price']:,} ت", callback_data=f"sell_{k}")]
-        for k, v in CHICKEN_SELL_ITEMS.items()
-    ]
-    await update.message.reply_text("فروش چیکن:", reply_markup=InlineKeyboardMarkup(rows))
+    await update.message.reply_text(
+        "لیست فروش چیکن به ما (مبنای هر 1K برابر 15,000 تومان + اضافه پله‌به‌پله):",
+        reply_markup=build_two_col_keyboard(CHICKEN_SELL_ITEMS, "sell_"),
+    )
 
 
 async def sell_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -369,41 +431,38 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    try:
-        init_db()
-        app = Application.builder().token(BOT_TOKEN).build()
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
 
-        conv_handler = ConversationHandler(
-            entry_points=[
-                CommandHandler("start", start),
-                MessageHandler(filters.Regex("^پروفایل من / ویرایش$"), edit_profile),
-                CallbackQueryHandler(buy_select, pattern="^buy_"),
-                CallbackQueryHandler(sell_select, pattern="^sell_"),
-                MessageHandler(filters.Regex("^پشتیبانی$"), support_start),
-            ],
-            states={
-                REG_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_name)],
-                REG_PUBG_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_id)],
-                WAITING_RECEIPT: [MessageHandler(filters.PHOTO, receipt_photo)],
-                SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, sell_card)],
-                SELL_VIDEO: [MessageHandler(filters.VIDEO, sell_video)],
-                SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_recv)],
-            },
-            fallbacks=[CommandHandler("cancel", cancel)],
-        )
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler("start", start),
+            MessageHandler(filters.Regex("^پروفایل من / ویرایش$"), edit_profile),
+            CallbackQueryHandler(buy_select, pattern="^buy_"),
+            CallbackQueryHandler(sell_select, pattern="^sell_"),
+            MessageHandler(filters.Regex("^پشتیبانی$"), support_start),
+        ],
+        states={
+            REG_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_name)],
+            REG_PUBG_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_id)],
+            WAITING_RECEIPT: [MessageHandler(filters.PHOTO, receipt_photo)],
+            SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, sell_card)],
+            SELL_VIDEO: [MessageHandler(filters.VIDEO, sell_video)],
+            SUPPORT_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, support_recv)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+    )
 
-        app.add_handler(conv_handler)
-        app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
-        app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
-        app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
-        app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(approve|reject)_"))
+    app.add_handler(conv_handler)
+    app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
+    app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
+    app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
+    app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(approve|reject)_"))
 
-        print("ربات کاسس روشن شد...", flush=True)
-        app.run_polling(drop_pending_updates=True)
-    except Exception as e:
-        print(f"خطای حیاتی در اجرای ربات: {e}", flush=True)
-        raise
+    print("ربات کاسس روشن شد...", flush=True)
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
     main()
+    
