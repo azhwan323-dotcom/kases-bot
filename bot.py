@@ -21,15 +21,14 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = "8674486570:AAEM0zUhM7xNcMRCQ6pK-Yu2Ae22TsUCK1w"
-BOT_USERNAME = "Cases_Ai_1_bot"  # یوزرنیم ربات بدون @ (در صورت تغییر، اینجا را به‌روز کن)
+BOT_USERNAME = "Cases_Ai_1_bot"
 ADMIN_ID = 8218445560
-MINI_APP_URL = "https://example.com/kases-miniapp"  # آدرس مینی‌اپ خودت را اینجا قرار بده
+MINI_APP_URL = "https://example.com/kases-miniapp"
 
 ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
 ADMIN_PUBG_ID = "52192704109"
 
-# لیست خرید یوسی (قیمت پایه از عکس * 1000 + سود پله‌به‌پله)
 UC_ITEMS = {
     "uc_60": {"name": "60 UC", "price": 292000 + 5000},
     "uc_120": {"name": "120 UC", "price": 584000 + 15000},
@@ -49,7 +48,6 @@ UC_ITEMS = {
     "uc_16200": {"name": "16200 UC", "price": 58520000 + 1800000},
 }
 
-# لیست خرید چیکن توسط کاربر (مبنای هر 1K = 13,000 تومان + سود پلکانی تا 200K)
 CHICKEN_BUY_ITEMS = {
     "cb_1k": {"name": "1K Chicken", "price": 13000 + 2000},
     "cb_15k": {"name": "15K Chicken", "price": 195000 + 15000},
@@ -60,7 +58,6 @@ CHICKEN_BUY_ITEMS = {
     "cb_200k": {"name": "200K Chicken", "price": 2600000 + 130000},
 }
 
-# لیست فروش چیکن به ما توسط کاربر (مبنای هر 1K = 12,000 تومان + افزایش پله‌به‌پله تا 300K)
 CHICKEN_SELL_ITEMS = {
     "cs_1k": {"name": "1K Chicken", "price": 12000},
     "cs_15k": {"name": "15K Chicken", "price": 180000 + 5000},
@@ -72,7 +69,6 @@ CHICKEN_SELL_ITEMS = {
     "cs_300k": {"name": "300K Chicken", "price": 3600000 + 120000},
 }
 
-# لیست یوسی و چیکن رایگان (60 UC = 26 امتیاز، هر 1K چیکن = 2 امتیاز)
 FREE_REWARD_ITEMS = {
     "free_uc_60": {"name": "60 UC رایگان", "points": 26},
     "free_chk_1k": {"name": "1K Chicken رایگان", "points": 2},
@@ -87,7 +83,6 @@ logging.basicConfig(level=logging.INFO)
 
 
 def validate_pubg_name(name: str):
-    """بررسی صحت نام اکانت پابجی."""
     name = " ".join(name.strip().split())
     if len(name) < 2 or len(name) > 25:
         return False, "نام اکانت پابجی باید بین ۲ تا ۲۵ کاراکتر باشد. دوباره وارد کنید:"
@@ -99,7 +94,6 @@ def validate_pubg_name(name: str):
 
 
 def validate_pubg_id(pid: str):
-    """بررسی صحت آیدی عددی اکانت پابجی."""
     pid = pid.strip()
     if not pid.isdigit():
         return False, "آیدی عددی پابجی باید فقط شامل رقم (0 تا 9) باشد. دوباره وارد کنید:"
@@ -138,7 +132,6 @@ def init_db():
         "user_id INTEGER PRIMARY KEY, pubg_name TEXT, pubg_id TEXT, "
         "points INTEGER DEFAULT 0, referrals INTEGER DEFAULT 0, invited_by INTEGER)"
     )
-    # مهاجرت ایمن ستون‌های امتیازی اگر جدول قدیمی وجود داشت
     c.execute("PRAGMA table_info(users)")
     existing_cols = {col[1] for col in c.fetchall()}
     if "points" not in existing_cols:
