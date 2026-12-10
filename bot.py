@@ -23,7 +23,7 @@ from telegram.ext import (
 BOT_TOKEN = "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8"
 BOT_USERNAME = "Cases_Ai_1_bot"
 ADMIN_ID = 8218445560
-MINI_APP_URL = "https://example.com/kases-miniapp"
+MINI_APP_URL = "[https://azhwan323-dotcom.github.io/kases-bot/](https://azhwan323-dotcom.github.io/kases-bot/)"
 
 ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
