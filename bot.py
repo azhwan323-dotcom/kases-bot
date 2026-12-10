@@ -44,8 +44,8 @@ ADMIN_CARD_NAME = "امینی"
 ADMIN_PUBG_ID = "52192704109"
 
 UC_ITEMS = {
-    "uc_10": {"name": "10 UC", "price": 50000 + 10000},
-    "uc_60": {"name": را "60 UC", "price": 292000 + 5000},
+    "uc_10": {"name": "10 UC", "price": 60000},
+    "uc_60": {"name": "60 UC", "price": 292000 + 5000},
     "uc_120": {"name": "120 UC", "price": 584000 + 15000},
     "uc_180": {"name": "180 UC", "price": 876000 + 35000},
     "uc_240": {"name": "240 UC", "price": 1168000 + 50000},
@@ -62,6 +62,7 @@ UC_ITEMS = {
     "uc_8100": {"name": "8100 UC", "price": 29260000 + 950000},
     "uc_16200": {"name": "16200 UC", "price": 58520000 + 1800000},
 }
+
 
 CHICKEN_BUY_ITEMS = {
     "cb_1k": {"name": "1K Chicken", "price": 13000 + 2000},
