@@ -20,7 +20,7 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = "8674486570:AAEM0zUhM7xNcMRCQ6pK-Yu2Ae22TsUCK1w"
+BOT_TOKEN = "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8"
 BOT_USERNAME = "Cases_Ai_1_bot"
 ADMIN_ID = 8218445560
 MINI_APP_URL = "https://example.com/kases-miniapp"
