@@ -1,6 +1,10 @@
+import hashlib
+import json
 import logging
+import os
 import re
 import sqlite3
+import tempfile
 import jdatetime
 from telegram import (
     Update,
@@ -8,6 +12,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    KeyboardButton,
 )
 from telegram.ext import (
     Application,
@@ -19,9 +24,20 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8"
-BOT_USERNAME = "CASES_US_BOT"
-ADMIN_ID = 8218445560
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "CASES_US_BOT")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8218445560"))
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_PATH = os.getenv("DB_PATH", "kases_bot.db")
+
+USE_POSTGRES = False
+if DATABASE_URL:
+    try:
+        import psycopg2  # type: ignore
+        USE_POSTGRES = True
+    except ImportError:
+        logging.warning("DATABASE_URL set but psycopg2 not installed; falling back to SQLite.")
 
 ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
@@ -83,10 +99,97 @@ WITHDRAW_TIERS = {
     "wd_200k": {"name": "برداشت 200,000 تومان", "amount": 200000, "points": 60},
 }
 
-REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG, WITHDRAW_CARD = range(7)
-ADMIN_INPUT = 99
+(
+    AUTH_CHOICE,
+    REG_PHONE,
+    REG_NAME,
+    REG_PUBG_ID,
+    REG_PASSWORD,
+    LOGIN_PHONE,
+    LOGIN_PASSWORD,
+    WAITING_RECEIPT,
+    SELL_CARD,
+    SELL_VIDEO,
+    SUPPORT_MSG,
+    WITHDRAW_CARD,
+) = range(12)
 
 logging.basicConfig(level=logging.INFO)
+
+
+class DBConnection:
+    def __init__(self):
+        self.is_pg = USE_POSTGRES
+        if self.is_pg:
+            import psycopg2  # type: ignore
+            self.conn = psycopg2.connect(DATABASE_URL)
+        else:
+            parent = os.path.dirname(DB_PATH)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            self.conn = sqlite3.connect(DB_PATH)
+
+    def cursor(self):
+        return DBCursor(self.conn.cursor(), self.is_pg)
+
+    def commit(self):
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+class DBCursor:
+    def __init__(self, cur, is_pg: bool):
+        self.cur = cur
+        self.is_pg = is_pg
+
+    def _adapt(self, sql: str) -> str:
+        if not self.is_pg:
+            return sql
+        sql = sql.replace("?", "%s")
+        sql = sql.replace("INSERT OR IGNORE INTO", "INSERT INTO")
+        sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        if "INSERT INTO admins" in sql and "ON CONFLICT" not in sql:
+            sql += " ON CONFLICT (user_id) DO NOTHING"
+        if "INSERT INTO settings" in sql and "ON CONFLICT" not in sql:
+            sql += " ON CONFLICT (key) DO NOTHING"
+        if "INSERT INTO users" in sql and "ON CONFLICT" not in sql:
+            sql += " ON CONFLICT (user_id) DO NOTHING"
+        return sql
+
+    def execute(self, sql: str, params=()):
+        adapted = self._adapt(sql)
+        if self.is_pg and adapted.strip().upper().startswith("INSERT INTO orders") and "RETURNING" not in adapted.upper():
+            adapted += " RETURNING order_id"
+        self.cur.execute(adapted, params)
+        return self
+
+    def fetchone(self):
+        return self.cur.fetchone()
+
+    def fetchall(self):
+        return self.cur.fetchall()
+
+    @property
+    def lastrowid(self):
+        if self.is_pg:
+            row = self.cur.fetchone()
+            return row[0] if row else None
+        return self.cur.lastrowid
+
+
+def normalize_phone(raw_phone: str) -> str:
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if digits.startswith("98") and len(digits) == 12:
+        digits = "0" + digits[2:]
+    elif len(digits) == 10 and digits.startswith("9"):
+        digits = "0" + digits
+    return digits
+
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.strip().encode("utf-8")).hexdigest()
 
 
 def validate_pubg_name(name: str):
@@ -150,34 +253,50 @@ def build_withdraw_keyboard():
 
 
 def init_db():
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
+    pk = "SERIAL PRIMARY KEY" if conn.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
     c.execute(
         "CREATE TABLE IF NOT EXISTS users ("
-        "user_id INTEGER PRIMARY KEY, pubg_name TEXT, pubg_id TEXT, "
-        "points INTEGER DEFAULT 0, referrals INTEGER DEFAULT 0, invited_by INTEGER)"
+        "user_id BIGINT PRIMARY KEY, pubg_name TEXT, pubg_id TEXT, "
+        "phone TEXT, password_hash TEXT, is_verified INTEGER DEFAULT 0, "
+        "points INTEGER DEFAULT 0, referrals INTEGER DEFAULT 0, invited_by BIGINT)"
     )
-    c.execute("PRAGMA table_info(users)")
-    existing_cols = {col[1] for col in c.fetchall()}
-    if "points" not in existing_cols:
-        c.execute("ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0")
-    if "referrals" not in existing_cols:
-        c.execute("ALTER TABLE users ADD COLUMN referrals INTEGER DEFAULT 0")
-    if "invited_by" not in existing_cols:
-        c.execute("ALTER TABLE users ADD COLUMN invited_by INTEGER")
+
+    if conn.is_pg:
+        for col_ddl in [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS referrals INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by BIGINT",
+        ]:
+            c.execute(col_ddl)
+    else:
+        c.execute("PRAGMA table_info(users)")
+        cols = {r[1] for r in c.fetchall()}
+        if "phone" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+        if "password_hash" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        if "is_verified" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
+        if "points" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0")
+        if "referrals" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN referrals INTEGER DEFAULT 0")
+        if "invited_by" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN invited_by BIGINT")
 
     c.execute(
-        "CREATE TABLE IF NOT EXISTS orders ("
-        "order_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, "
-        "order_type TEXT, item_name TEXT, price INTEGER, user_card TEXT, status TEXT, "
-        "points_used INTEGER DEFAULT 0)"
+        f"CREATE TABLE IF NOT EXISTS orders ("
+        f"order_id {pk}, user_id BIGINT, "
+        f"order_type TEXT, item_name TEXT, price BIGINT, user_card TEXT, status TEXT, "
+        f"points_used INTEGER DEFAULT 0)"
     )
-    c.execute("PRAGMA table_info(orders)")
-    order_cols = {col[1] for col in c.fetchall()}
-    if "points_used" not in order_cols:
-        c.execute("ALTER TABLE orders ADD COLUMN points_used INTEGER DEFAULT 0")
-
-    c.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)")
+    c.execute("CREATE TABLE IF NOT EXISTS admins (user_id BIGINT PRIMARY KEY)")
     c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
 
     c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
@@ -199,10 +318,9 @@ def init_db():
         c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
 
     c.execute(
-        "CREATE TABLE IF NOT EXISTS inline_buttons ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url_or_text TEXT, kind TEXT DEFAULT 'url')"
+        f"CREATE TABLE IF NOT EXISTS inline_buttons ("
+        f"id {pk}, title TEXT, url_or_text TEXT, kind TEXT DEFAULT 'url')"
     )
-
     conn.commit()
     conn.close()
 
@@ -210,7 +328,7 @@ def init_db():
 def is_admin(user_id: int) -> bool:
     if user_id == ADMIN_ID:
         return True
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
     ok = c.fetchone() is not None
@@ -219,7 +337,7 @@ def is_admin(user_id: int) -> bool:
 
 
 def get_setting(key: str, fallback: str = "") -> str:
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute("SELECT value FROM settings WHERE key = ?", (key,))
     row = c.fetchone()
@@ -228,9 +346,16 @@ def get_setting(key: str, fallback: str = "") -> str:
 
 
 def set_setting(key: str, value: str):
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+    if conn.is_pg:
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            (key, value),
+        )
+    else:
+        c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
     conn.commit()
     conn.close()
 
@@ -244,10 +369,11 @@ def get_reward_points(key: str, default_pts: int) -> int:
 
 
 def get_user(user_id):
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute(
-        "SELECT pubg_name, pubg_id, COALESCE(points, 0), COALESCE(referrals, 0), invited_by "
+        "SELECT pubg_name, pubg_id, COALESCE(points, 0), COALESCE(referrals, 0), invited_by, "
+        "COALESCE(phone, ''), COALESCE(password_hash, ''), COALESCE(is_verified, 0) "
         "FROM users WHERE user_id = ?",
         (user_id,),
     )
@@ -256,97 +382,173 @@ def get_user(user_id):
     return row
 
 
-def ensure_user_exists(user_id: int, default_name: str = "کاربر جدید"):
-    conn = sqlite3.connect("kases_bot.db")
+def is_user_verified(user_id: int) -> bool:
+    u = get_user(user_id)
+    if not u:
+        return False
+    return bool(u[7] == 1 and u[0] and u[1] and u[5] and u[6])
+
+
+def get_user_by_phone(phone: str):
+    norm = normalize_phone(phone)
+    conn = DBConnection()
     c = conn.cursor()
-    c.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
-    exists = c.fetchone() is not None
-    if not exists:
-        c.execute(
-            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
-            "VALUES (?, ?, '', 0, 0, NULL)",
-            (user_id, default_name),
-        )
-        conn.commit()
+    c.execute(
+        "SELECT user_id, pubg_name, pubg_id, COALESCE(points, 0), COALESCE(referrals, 0), "
+        "COALESCE(password_hash, ''), COALESCE(is_verified, 0) "
+        "FROM users WHERE phone = ?",
+        (norm,),
+    )
+    row = c.fetchone()
     conn.close()
-    return not exists
+    return row
 
 
-def register_referral_on_start(new_user_id: int, new_user_name: str, inviter_id: int):
-    if not inviter_id or inviter_id <= 0 or inviter_id == new_user_id:
-        return False, "self_or_invalid"
+def complete_user_registration(
+    tg_user_id: int,
+    phone: str,
+    pubg_name: str,
+    pubg_id: str,
+    password: str,
+    inviter_id: int | None = None,
+):
+    norm_phone = normalize_phone(phone)
+    pw_hash = hash_password(password)
     ref_pts = int(get_setting("ref_points", "1") or "1")
 
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
 
-    c.execute("SELECT user_id FROM users WHERE user_id = ?", (inviter_id,))
-    if not c.fetchone():
-        c.execute(
-            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
-            "VALUES (?, 'دعوت‌کننده', '', 0, 0, NULL)",
-            (inviter_id,),
-        )
+    c.execute("SELECT user_id, COALESCE(points, 0), COALESCE(referrals, 0), invited_by FROM users WHERE phone = ?", (norm_phone,))
+    phone_owner = c.fetchone()
 
-    c.execute("SELECT invited_by FROM users WHERE user_id = ?", (new_user_id,))
-    row = c.fetchone()
-    if row is None:
-        c.execute(
-            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
-            "VALUES (?, ?, '', 0, 0, ?)",
-            (new_user_id, new_user_name, inviter_id),
-        )
-    elif row[0] is not None:
-        conn.commit()
-        conn.close()
-        return False, "already_invited"
+    c.execute("SELECT user_id, COALESCE(points, 0), COALESCE(referrals, 0), invited_by, COALESCE(is_verified, 0) FROM users WHERE user_id = ?", (tg_user_id,))
+    current_row = c.fetchone()
+
+    referral_awarded = False
+
+    if phone_owner and phone_owner[0] != tg_user_id:
+        old_uid, old_pts, old_refs, old_inviter = phone_owner
+        cur_pts = current_row[1] if current_row else 0
+        cur_refs = current_row[2] if current_row else 0
+        merged_pts = old_pts + cur_pts
+        merged_refs = old_refs + cur_refs
+        final_inviter = old_inviter or inviter_id
+
+        c.execute("DELETE FROM users WHERE user_id = ?", (old_uid,))
+        if current_row:
+            c.execute(
+                "UPDATE users SET pubg_name=?, pubg_id=?, phone=?, password_hash=?, is_verified=1, "
+                "points=?, referrals=?, invited_by=? WHERE user_id=?",
+                (pubg_name, pubg_id, norm_phone, pw_hash, merged_pts, merged_refs, final_inviter, tg_user_id),
+            )
+        else:
+            c.execute(
+                "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (tg_user_id, pubg_name, pubg_id, norm_phone, pw_hash, merged_pts, merged_refs, final_inviter),
+            )
+        c.execute("UPDATE orders SET user_id = ? WHERE user_id = ?", (tg_user_id, old_uid))
     else:
-        c.execute(
-            "UPDATE users SET invited_by = ? WHERE user_id = ?",
-            (inviter_id, new_user_id),
-        )
+        existing_inviter = current_row[3] if current_row else None
+        was_verified = current_row[4] if current_row else 0
+        final_inviter = existing_inviter or inviter_id
 
+        if current_row:
+            c.execute(
+                "UPDATE users SET pubg_name=?, pubg_id=?, phone=?, password_hash=?, is_verified=1, invited_by=? "
+                "WHERE user_id=?",
+                (pubg_name, pubg_id, norm_phone, pw_hash, final_inviter, tg_user_id),
+            )
+        else:
+            c.execute(
+                "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
+                "VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?)",
+                (tg_user_id, pubg_name, pubg_id, norm_phone, pw_hash, final_inviter),
+            )
+
+        if (
+            not was_verified
+            and final_inviter
+            and final_inviter != tg_user_id
+        ):
+            c.execute("SELECT user_id FROM users WHERE user_id = ?", (final_inviter,))
+            if not c.fetchone():
+                c.execute(
+                    "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
+                    "VALUES (?, 'دعوت‌کننده', '', '', '', 0, 0, 0, NULL)",
+                    (final_inviter,),
+                )
+            c.execute(
+                "UPDATE users SET points = COALESCE(points, 0) + ?, "
+                "referrals = COALESCE(referrals, 0) + 1 WHERE user_id = ?",
+                (ref_pts, final_inviter),
+            )
+            referral_awarded = True
+
+    conn.commit()
+    conn.close()
+    return referral_awarded
+
+
+def login_with_phone_and_password(new_tg_uid: int, phone: str, password: str):
+    norm_phone = normalize_phone(phone)
+    pw_hash = hash_password(password)
+
+    conn = DBConnection()
+    c = conn.cursor()
     c.execute(
-        "UPDATE users SET points = COALESCE(points, 0) + ?, "
-        "referrals = COALESCE(referrals, 0) + 1 WHERE user_id = ?",
-        (ref_pts, inviter_id),
+        "SELECT user_id, pubg_name, pubg_id, COALESCE(points, 0), COALESCE(referrals, 0), "
+        "invited_by, COALESCE(password_hash, ''), COALESCE(is_verified, 0) "
+        "FROM users WHERE phone = ?",
+        (norm_phone,),
     )
-    conn.commit()
-    conn.close()
-    return True, "ok"
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        return False, "شماره موبایل در سیستم یافت نشد."
 
+    old_uid, pubg_name, pubg_id, pts, refs, inviter, stored_hash, verified = row
+    if not verified or not stored_hash:
+        conn.close()
+        return False, "این شماره هنوز ثبت‌نام کامل ندارد. لطفاً گزینه ثبت‌نام را بزنید."
+    if stored_hash != pw_hash:
+        conn.close()
+        return False, "رمز عبور اشتباه است! دوباره تلاش کنید:"
 
-def update_user_pubg_profile(user_id: int, pubg_name: str, pubg_id: str, fallback_name: str):
-    conn = sqlite3.connect("kases_bot.db")
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
-    if c.fetchone():
+    if old_uid != new_tg_uid:
+        c.execute("SELECT COALESCE(points, 0), COALESCE(referrals, 0) FROM users WHERE user_id = ?", (new_tg_uid,))
+        cur = c.fetchone()
+        extra_pts = cur[0] if cur else 0
+        extra_refs = cur[1] if cur else 0
+        c.execute("DELETE FROM users WHERE user_id IN (?, ?)", (old_uid, new_tg_uid))
         c.execute(
-            "UPDATE users SET pubg_name = ?, pubg_id = ? WHERE user_id = ?",
-            (pubg_name, pubg_id, user_id),
+            "INSERT INTO users (user_id, pubg_name, pubg_id, phone, password_hash, is_verified, points, referrals, invited_by) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            (new_tg_uid, pubg_name, pubg_id, norm_phone, stored_hash, pts + extra_pts, refs + extra_refs, inviter),
         )
-    else:
-        c.execute(
-            "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
-            "VALUES (?, ?, ?, 0, 0, NULL)",
-            (user_id, pubg_name or fallback_name, pubg_id),
-        )
-    conn.commit()
+        c.execute("UPDATE orders SET user_id = ? WHERE user_id = ?", (new_tg_uid, old_uid))
+        conn.commit()
+
     conn.close()
+    return True, {
+        "pubg_name": pubg_name,
+        "pubg_id": pubg_id,
+        "points": pts,
+        "referrals": refs,
+        "phone": norm_phone,
+    }
 
 
 def spend_points(user_id: int, amount: int) -> bool:
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute("SELECT COALESCE(points, 0) FROM users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
     if not row or row[0] < amount:
         conn.close()
         return False
-    c.execute(
-        "UPDATE users SET points = COALESCE(points, 0) - ? WHERE user_id = ?",
-        (amount, user_id),
-    )
+    c.execute("UPDATE users SET points = COALESCE(points, 0) - ? WHERE user_id = ?", (amount, user_id))
     conn.commit()
     conn.close()
     return True
@@ -355,18 +557,15 @@ def spend_points(user_id: int, amount: int) -> bool:
 def refund_points(user_id: int, amount: int):
     if amount <= 0:
         return
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
-    c.execute(
-        "UPDATE users SET points = COALESCE(points, 0) + ? WHERE user_id = ?",
-        (amount, user_id),
-    )
+    c.execute("UPDATE users SET points = COALESCE(points, 0) + ? WHERE user_id = ?", (amount, user_id))
     conn.commit()
     conn.close()
 
 
 def create_order(user_id, order_type, item_name, price, user_card="", points_used=0):
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute(
         "INSERT INTO orders (user_id, order_type, item_name, price, user_card, status, points_used) "
@@ -380,7 +579,7 @@ def create_order(user_id, order_type, item_name, price, user_card="", points_use
 
 
 def get_order(order_id):
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute(
         "SELECT order_id, user_id, order_type, item_name, price, user_card, status, "
@@ -393,7 +592,7 @@ def get_order(order_id):
 
 
 def set_status(order_id, status):
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute("UPDATE orders SET status = ? WHERE order_id = ?", (status, order_id))
     conn.commit()
@@ -415,7 +614,27 @@ def main_kb():
             ["فروش چیکن به ما", "یوسی و چیکن رایگان"],
             ["بنر تبلیغاتی", "موجودی امتیاز"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
-            ["درآمدزایی"],
+            ["درآمدزایی", "ورود به حساب دیگر"],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def auth_choice_kb():
+    return ReplyKeyboardMarkup(
+        [
+            ["ثبت‌نام و احراز هویت جدید"],
+            ["ورود به حساب قبلی (شماره و رمز)"],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def contact_share_kb():
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("📱 اشتراک‌گذاری شماره موبایل من", request_contact=True)],
+            ["ورود به حساب قبلی (شماره و رمز)"],
         ],
         resize_keyboard=True,
     )
@@ -442,9 +661,34 @@ def admin_panel_kb(page: int = 1):
             [InlineKeyboardButton("24. امتیاز 60 UC", callback_data="adm_24"), InlineKeyboardButton("25. امتیاز 1K چیکن", callback_data="adm_25")],
             [InlineKeyboardButton("26. امتیاز دعوت", callback_data="adm_26"), InlineKeyboardButton("27. جوین اجباری", callback_data="adm_27")],
             [InlineKeyboardButton("28. تعمیرات ربات", callback_data="adm_28"), InlineKeyboardButton("29. جستجوی کاربر", callback_data="adm_29")],
-            [InlineKeyboardButton("30. سفارش‌ها/ریست", callback_data="adm_30"), InlineKeyboardButton("◀ صفحه ۱", callback_data="adm_page_1")],
+            [InlineKeyboardButton("30. سفارش‌ها/بک‌آپ", callback_data="adm_30"), InlineKeyboardButton("◀ صفحه ۱", callback_data="adm_page_1")],
         ]
     return InlineKeyboardMarkup(rows)
+
+
+async def backup_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    conn = DBConnection()
+    c = conn.cursor()
+    c.execute("SELECT user_id, pubg_name, pubg_id, phone, is_verified, points, referrals, invited_by FROM users")
+    users = c.fetchall()
+    c.execute("SELECT order_id, user_id, order_type, item_name, price, user_card, status, points_used FROM orders")
+    orders = c.fetchall()
+    c.execute("SELECT key, value FROM settings")
+    settings = c.fetchall()
+    conn.close()
+
+    payload = {"users": users, "orders": orders, "settings": settings}
+    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
+    json.dump(payload, tmp, ensure_ascii=False, indent=2)
+    tmp.close()
+    try:
+        with open(tmp.name, "rb") as f:
+            await update.message.reply_document(document=f, filename="kases_backup.json", caption="بک‌آپ کامل دیتابیس کاسس")
+    finally:
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
 
 
 async def check_maintenance_and_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -470,82 +714,261 @@ async def check_maintenance_and_join(update: Update, context: ContextTypes.DEFAU
     return True
 
 
+async def require_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    uid = update.effective_user.id
+    if is_user_verified(uid):
+        return True
+    if update.message:
+        await update.message.reply_text(
+            "🔒 برای استفاده از ربات، ابتدا باید احراز هویت و ثبت‌نام کنید (یا با شماره و رمز عبور وارد شوید):",
+            reply_markup=auth_choice_kb(),
+        )
+    elif update.callback_query:
+        await update.callback_query.answer("ابتدا با /start ثبت‌نام یا ورود کنید.", show_alert=True)
+    return False
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return ConversationHandler.END
-    tg_user = update.effective_user
-    uid = tg_user.id
-    display_name = tg_user.full_name or "کاربر جدید"
 
-    inviter_id = None
+    uid = update.effective_user.id
     for arg in (context.args or []):
         if arg.startswith("ref_"):
             raw_id = arg.replace("ref_", "", 1)
-            if raw_id.isdigit():
-                inviter_id = int(raw_id)
+            if raw_id.isdigit() and int(raw_id) != uid:
+                context.user_data["pending_inviter"] = int(raw_id)
                 break
 
-    referral_counted = False
-    reason = ""
-    if inviter_id is not None:
-        referral_counted, reason = register_referral_on_start(uid, display_name, inviter_id)
-        if referral_counted:
-            try:
-                await context.bot.send_message(
-                    chat_id=inviter_id,
-                    text=(
-                        f"🎉 تبریک! کاربر «{display_name}» با لینک دعوت اختصاصی شما وارد ربات شد.\n"
-                        f"⭐ ۱ امتیاز به موجودی شما اضافه شد."
-                    ),
-                )
-            except Exception:
-                pass
-    else:
-        ensure_user_exists(uid, display_name)
+    if is_user_verified(uid):
+        user = get_user(uid)
+        custom_welcome = get_setting("welcome_msg", "").strip()
+        base_text = custom_welcome or (
+            f"سلام {user[0]} عزیز! خوش آمدید.\n"
+            f"🎮 نام اکانت: {user[0]}\n"
+            f"🆔 آیدی پابجی: {user[1]}\n"
+            f"📱 شماره تاییدشده: {user[5]}\n"
+            f"⭐ امتیاز فعلی: {user[2]} امتیاز"
+        )
+        conn = DBConnection()
+        c = conn.cursor()
+        c.execute("SELECT id, title, url_or_text, kind FROM inline_buttons ORDER BY id ASC")
+        btns = c.fetchall()
+        conn.close()
 
-    user = get_user(uid)
-    pubg_name = user[0] if user and user[0] else display_name
-    pubg_id = user[1] if user and user[1] else "ثبت‌نشده"
+        await update.message.reply_text(base_text, reply_markup=main_kb())
+        if btns:
+            rows = []
+            for bid, title, target, kind in btns:
+                if kind == "url":
+                    rows.append([InlineKeyboardButton(title, url=target)])
+                else:
+                    rows.append([InlineKeyboardButton(title, callback_data=f"cbtn_{bid}")])
+            await update.message.reply_text("کلیدهای شیشه‌ای:", reply_markup=InlineKeyboardMarkup(rows))
+        return ConversationHandler.END
 
-    custom_welcome = get_setting("welcome_msg", "").strip()
-    extra_note = ""
-    if referral_counted:
-        extra_note = "\n✅ دعوت شما ثبت شد و ۱ امتیاز به دعوت‌کننده داده شد."
-    elif reason == "already_invited":
-        extra_note = "\nℹ️ این اکانت قبلاً در سیستم ثبت شده است."
-
-    base_text = custom_welcome or (
-        f"سلام {pubg_name} عزیز! به ربات کاسس خوش آمدید.{extra_note}\n"
-        f"آیدی پابجی: {pubg_id}"
+    await update.message.reply_text(
+        "👋 به ربات کاسس خوش آمدید!\n\n"
+        "برای استفاده از امکانات ربات، ابتدا باید احراز هویت کنید (اشتراک‌گذاری شماره موبایل + نام و آیدی پابجی + رمز عبور).\n"
+        "اگر قبلاً ثبت‌نام کرده‌اید، با شماره و رمز عبور وارد شوید تا امتیازها و اطلاعات قبلی شما نمایش داده شود:",
+        reply_markup=auth_choice_kb(),
     )
+    return AUTH_CHOICE
 
-    conn = sqlite3.connect("kases_bot.db")
-    c = conn.cursor()
-    c.execute("SELECT id, title, url_or_text, kind FROM inline_buttons ORDER BY id ASC")
-    btns = c.fetchall()
-    conn.close()
 
-    kb = None
-    if btns:
-        rows = []
-        for bid, title, target, kind in btns:
-            if kind == "url":
-                rows.append([InlineKeyboardButton(title, url=target)])
-            else:
-                rows.append([InlineKeyboardButton(title, callback_data=f"cbtn_{bid}")])
-        kb = InlineKeyboardMarkup(rows)
+async def auth_choice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    txt = (update.message.text or "").strip()
+    if "ورود" in txt:
+        await update.message.reply_text(
+            "📱 شماره موبایل ثبت‌شده خود را وارد کنید (مثلاً 09123456789):",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return LOGIN_PHONE
 
-    await update.message.reply_text(base_text, reply_markup=main_kb())
-    if kb:
-        await update.message.reply_text("کلیدهای شیشه‌ای:", reply_markup=kb)
+    await update.message.reply_text(
+        "مرحله ۱ از ۴ — احراز هویت شماره موبایل:\n"
+        "لطفاً روی دکمه زیر بزنید تا شماره موبایل خودتان به صورت خودکار تایید شود:",
+        reply_markup=contact_share_kb(),
+    )
+    return REG_PHONE
+
+
+async def reg_phone_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    txt = (update.message.text or "").strip()
+    if "ورود" in txt:
+        await update.message.reply_text(
+            "📱 شماره موبایل ثبت‌شده خود را وارد کنید (مثلاً 09123456789):",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return LOGIN_PHONE
+
+    contact = update.message.contact
+    if not contact:
+        await update.message.reply_text(
+            "⚠️ تایید شماره فقط از طریق دکمه «📱 اشتراک‌گذاری شماره موبایل من» انجام می‌شود:",
+            reply_markup=contact_share_kb(),
+        )
+        return REG_PHONE
+
+    if contact.user_id != update.effective_user.id:
+        await update.message.reply_text(
+            "❌ این شماره متعلق به اکانت تلگرام خود شما نیست! لطفاً فقط شماره خودتان را به اشتراک بگذارید:",
+            reply_markup=contact_share_kb(),
+        )
+        return REG_PHONE
+
+    norm_phone = normalize_phone(contact.phone_number)
+    if len(norm_phone) < 10:
+        await update.message.reply_text("شماره موبایل معتبر نیست. دوباره امتحان کنید:", reply_markup=contact_share_kb())
+        return REG_PHONE
+
+    context.user_data["reg_phone"] = norm_phone
+    existing = get_user_by_phone(norm_phone)
+    note = ""
+    if existing and existing[6] == 1:
+        note = f"\nℹ️ حساب قبلی با امتیاز {existing[3]} برای این شماره پیدا شد؛ پس از تکمیل مراحل، اطلاعات قبلی شما بازیابی می‌شود."
+
+    await update.message.reply_text(
+        f"✅ شماره {norm_phone} تایید شد.{note}\n\n"
+        "مرحله ۲ از ۴ — لطفاً نام اکانت پابجی خود را وارد کنید:",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    return REG_NAME
+
+
+async def reg_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await admin_input_handler(update, context):
+        return ConversationHandler.END
+    ok, result = validate_pubg_name(update.message.text or "")
+    if not ok:
+        await update.message.reply_text(result)
+        return REG_NAME
+    context.user_data["pubg_name"] = result
+    await update.message.reply_text("مرحله ۳ از ۴ — عالیه! حالا آیدی عددی پابجی خود را وارد کنید:")
+    return REG_PUBG_ID
+
+
+async def reg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ok, result = validate_pubg_id(update.message.text or "")
+    if not ok:
+        await update.message.reply_text(result)
+        return REG_PUBG_ID
+    context.user_data["pubg_id"] = result
+    await update.message.reply_text(
+        "مرحله ۴ از ۴ — یک رمز عبور دلخواه (حداقل ۴ کاراکتر) برای حساب خود تعیین کنید تا هر زمان با شماره و رمز وارد شوید:"
+    )
+    return REG_PASSWORD
+
+
+async def reg_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pw = (update.message.text or "").strip()
+    if len(pw) < 4:
+        await update.message.reply_text("رمز عبور باید حداقل ۴ کاراکتر باشد. یک رمز عبور دیگر وارد کنید:")
+        return REG_PASSWORD
+
+    uid = update.effective_user.id
+    user_prev = get_user(uid)
+    phone = context.user_data.get("reg_phone") or (user_prev[5] if user_prev else "")
+    if not phone:
+        await update.message.reply_text(
+            "ابتدا شماره موبایل خود را تایید کنید:",
+            reply_markup=contact_share_kb(),
+        )
+        return REG_PHONE
+
+    name = context.user_data["pubg_name"]
+    pid = context.user_data["pubg_id"]
+    inviter_id = context.user_data.pop("pending_inviter", None)
+
+    referral_awarded = complete_user_registration(uid, phone, name, pid, pw, inviter_id=inviter_id)
+    if referral_awarded and inviter_id:
+        ref_pts = get_setting("ref_points", "1")
+        try:
+            await context.bot.send_message(
+                chat_id=inviter_id,
+                text=(
+                    f"🎉 تبریک! کاربر «{name}» با لینک دعوت اختصاصی شما وارد شد و احراز هویت را تکمیل کرد.\n"
+                    f"⭐ {ref_pts} امتیاز به موجودی شما اضافه شد."
+                ),
+            )
+        except Exception:
+            pass
+
+    user_now = get_user(uid)
+    await update.message.reply_text(
+        "✅ ثبت‌نام و احراز هویت با موفقیت تکمیل شد!\n\n"
+        f"🎮 نام اکانت: {user_now[0]}\n"
+        f"🆔 آیدی پابجی: {user_now[1]}\n"
+        f"📱 شماره موبایل: {user_now[5]}\n"
+        f"⭐ موجودی امتیاز: {user_now[2]} امتیاز",
+        reply_markup=main_kb(),
+    )
     return ConversationHandler.END
+
+
+async def login_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📱 شماره موبایل ثبت‌شده خود را وارد کنید (مثلاً 09123456789):",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    return LOGIN_PHONE
+
+
+async def login_phone_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    norm_phone = normalize_phone(update.message.text or "")
+    if len(norm_phone) < 10:
+        await update.message.reply_text("شماره موبایل نامعتبر است. دوباره وارد کنید:")
+        return LOGIN_PHONE
+    context.user_data["login_phone"] = norm_phone
+    await update.message.reply_text("🔑 حالا رمز عبور حساب خود را وارد کنید:")
+    return LOGIN_PASSWORD
+
+
+async def login_password_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pw = (update.message.text or "").strip()
+    phone = context.user_data.get("login_phone", "")
+    ok, res = login_with_phone_and_password(update.effective_user.id, phone, pw)
+    if not ok:
+        await update.message.reply_text(
+            f"❌ {res}\n\nاگر حساب ندارید /start را بزنید.",
+            reply_markup=auth_choice_kb(),
+        )
+        return AUTH_CHOICE
+
+    user_now = get_user(update.effective_user.id)
+    await update.message.reply_text(
+        "✅ ورود با موفقیت انجام شد! اطلاعات و امتیازهای قبلی شما بازیابی شد:\n\n"
+        f"🎮 نام اکانت: {user_now[0]}\n"
+        f"🆔 آیدی پابجی: {user_now[1]}\n"
+        f"📱 شماره موبایل: {user_now[5]}\n"
+        f"⭐ موجودی امتیاز: {user_now[2]} امتیاز\n"
+        f"👥 دعوت‌های موفق: {user_now[3]} نفر",
+        reply_markup=main_kb(),
+    )
+    return ConversationHandler.END
+
+
+async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_maintenance_and_join(update, context):
+        return ConversationHandler.END
+    if not await require_verified(update, context):
+        return AUTH_CHOICE
+    user = get_user(update.effective_user.id)
+    context.user_data["reg_phone"] = user[5]
+    await update.message.reply_text(
+        f"پروفایل فعلی: {user[0]} ({user[1]}) | شماره: {user[5]}\n"
+        "نام جدید اکانت پابجی را وارد کنید:",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    return REG_NAME
 
 
 async def income_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
+    if not await require_verified(update, context):
+        return
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
     points = user[2]
     referrals = user[3]
@@ -555,7 +978,7 @@ async def income_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "💰 بخش درآمدزایی با دعوت دوستان\n\n"
         f"⭐ امتیاز فعلی شما: {points} امتیاز\n"
         f"👥 تعداد دعوت‌های موفق: {referrals} نفر\n"
-        f"🎯 نرخ دعوت: هر دعوت موفق = {ref_pts} امتیاز\n\n"
+        f"🎯 نرخ دعوت: هر دعوت موفق (با احراز هویت) = {ref_pts} امتیاز\n\n"
         "📊 جدول تبدیل امتیاز به پول نقد:\n"
         "• 10,000 تومان = 3 امتیاز\n"
         "• 30,000 تومان = 9 امتیاز\n"
@@ -571,13 +994,16 @@ async def income_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def withdraw_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if not is_user_verified(update.effective_user.id):
+        await q.message.reply_text("ابتدا با /start احراز هویت را تکمیل کنید.", reply_markup=auth_choice_kb())
+        return ConversationHandler.END
+
     key = q.data.replace("wdreq_", "")
     tier = WITHDRAW_TIERS.get(key)
     if not tier:
         return ConversationHandler.END
 
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
     needed = tier["points"]
     if user[2] < needed:
@@ -611,29 +1037,12 @@ async def withdraw_card_recv(update: Update, context: ContextTypes.DEFAULT_TYPE)
     uid = update.effective_user.id
     needed = tier["points"]
     if not spend_points(uid, needed):
-        await update.message.reply_text(
-            "امتیاز شما در لحظه ثبت درخواست کافی نبود.",
-            reply_markup=main_kb(),
-        )
+        await update.message.reply_text("امتیاز شما در لحظه ثبت درخواست کافی نبود.", reply_markup=main_kb())
         return ConversationHandler.END
 
     user = get_user(uid)
-    oid = create_order(
-        uid,
-        "درآمدزایی / برداشت",
-        tier["name"],
-        tier["amount"],
-        user_card=card,
-        points_used=needed,
-    )
-    kb = [
-        [
-            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_wd_{oid}"),
-            InlineKeyboardButton("رد کردن", callback_data=f"reject_wd_{oid}"),
-        ]
-    ]
-    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
-    upid = user[1] if user and user[1] else "ثبت‌نشده"
+    oid = create_order(uid, "درآمدزایی / برداشت", tier["name"], tier["amount"], user_card=card, points_used=needed)
+    kb = [[InlineKeyboardButton("ثبت کردن", callback_data=f"approve_wd_{oid}"), InlineKeyboardButton("رد کردن", callback_data=f"reject_wd_{oid}")]]
     await context.bot.send_message(
         chat_id=ADMIN_ID,
         text=(
@@ -641,14 +1050,13 @@ async def withdraw_card_recv(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"مبلغ: {tier['amount']:,} تومان\n"
             f"امتیاز کسرشده: {needed} امتیاز\n"
             f"شماره کارت: {card}\n"
-            f"کاربر: {uname} ({upid})\n"
+            f"کاربر: {user[0]} ({user[1]}) | شماره: {user[5]}\n"
             f"آیدی تلگرام: {uid}"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
     )
     await update.message.reply_text(
-        f"✅ درخواست برداشت {tier['amount']:,} تومان ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\n"
-        f"کد پیگیری: #{oid}",
+        f"✅ درخواست برداشت {tier['amount']:,} تومان ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\nکد پیگیری: #{oid}",
         reply_markup=main_kb(),
     )
     return ConversationHandler.END
@@ -658,7 +1066,7 @@ async def custom_btn_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     bid = q.data.replace("cbtn_", "")
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
     c.execute("SELECT url_or_text FROM inline_buttons WHERE id = ?", (bid,))
     row = c.fetchone()
@@ -670,8 +1078,9 @@ async def custom_btn_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
+    mode = "PostgreSQL (پایدار)" if USE_POSTGRES else f"SQLite ({DB_PATH})"
     await update.message.reply_text(
-        "🛠 پنل مدیریت ۳۰ گزینه‌ای کاسس:",
+        f"🛠 پنل مدیریت ۳۰ گزینه‌ای کاسس:\nدیتابیس: {mode}\nبک‌آپ: /backup_db",
         reply_markup=admin_panel_kb(1),
     )
 
@@ -691,7 +1100,7 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await q.edit_message_reply_markup(reply_markup=admin_panel_kb(2))
         return
 
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
 
     if data == "adm_1":
@@ -704,9 +1113,7 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         c.execute("SELECT status, COUNT(*) FROM orders GROUP BY status")
         rows = dict(c.fetchall())
         conn.close()
-        await q.message.reply_text(
-            f"📦 در انتظار: {rows.get('pending',0)}\n✅ تاییدشده: {rows.get('approved',0)}\n❌ ردشده: {rows.get('rejected',0)}"
-        )
+        await q.message.reply_text(f"📦 در انتظار: {rows.get('pending',0)}\n✅ تاییدشده: {rows.get('approved',0)}\n❌ ردشده: {rows.get('rejected',0)}")
         return
     if data == "adm_3":
         c.execute("SELECT COALESCE(SUM(price),0), COALESCE(SUM(points_used),0) FROM orders WHERE status='approved'")
@@ -746,7 +1153,7 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         rows = c.fetchall()
         conn.close()
         txt = "\n".join([f"#{r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]}" for r in rows]) or "سفارشی نیست."
-        await q.message.reply_text(txt)
+        await q.message.reply_text(txt + "\n\nبرای دریافت فایل بک‌آپ /backup_db را بزنید.")
         return
 
     conn.close()
@@ -773,7 +1180,7 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "adm_24": "امتیاز مورد نیاز 60 UC رایگان:",
         "adm_25": "امتیاز مورد نیاز 1K چیکن رایگان:",
         "adm_26": "امتیاز هر دعوت موفق:",
-        "adm_29": "آیدی عددی یا نام پابجی برای جستجو:",
+        "adm_29": "آیدی عددی، شماره یا نام پابجی برای جستجو:",
     }
     await q.message.reply_text(prompts.get(data, "مقدار را بفرستید:"))
 
@@ -788,7 +1195,7 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     context.user_data.pop("adm_action", None)
     txt = (update.message.text or "").strip()
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
 
     try:
@@ -818,7 +1225,10 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             if action == "adm_8":
                 c.execute("UPDATE users SET points = COALESCE(points,0) + ? WHERE user_id = ?", (val, u_id))
             elif action == "adm_9":
-                c.execute("UPDATE users SET points = MAX(0, COALESCE(points,0) - ?) WHERE user_id = ?", (val, u_id))
+                c.execute(
+                    "UPDATE users SET points = CASE WHEN COALESCE(points,0) - ? < 0 THEN 0 ELSE COALESCE(points,0) - ? END WHERE user_id = ?",
+                    (val, val, u_id),
+                )
             else:
                 c.execute("UPDATE users SET points = ? WHERE user_id = ?", (val, u_id))
             conn.commit()
@@ -893,9 +1303,13 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             set_setting("ref_points", str(int(txt)))
             await update.message.reply_text("ذخیره شد.")
         elif action == "adm_29":
-            c.execute("SELECT user_id, pubg_name, pubg_id, points, referrals FROM users WHERE CAST(user_id AS TEXT)=? OR pubg_name LIKE ?", (txt, f"%{txt}%"))
+            c.execute(
+                "SELECT user_id, pubg_name, pubg_id, phone, points, referrals FROM users "
+                "WHERE CAST(user_id AS TEXT)=? OR pubg_name LIKE ? OR phone LIKE ?",
+                (txt, f"%{txt}%", f"%{txt}%"),
+            )
             rows = c.fetchall()
-            out = "\n".join([f"{r[0]} | {r[1]} | {r[2]} | pts:{r[3]} | ref:{r[4]}" for r in rows]) or "پیدا نشد."
+            out = "\n".join([f"{r[0]} | {r[1]} | {r[2]} | {r[3]} | pts:{r[4]} | ref:{r[5]}" for r in rows]) or "پیدا نشد."
             await update.message.reply_text(out)
     except Exception as e:
         await update.message.reply_text(f"فرمت نامعتبر است: {e}")
@@ -907,63 +1321,24 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def debug_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    conn = sqlite3.connect("kases_bot.db")
+    conn = DBConnection()
     c = conn.cursor()
-    c.execute("SELECT user_id, pubg_name, points, referrals, invited_by FROM users LIMIT 20")
+    c.execute("SELECT user_id, pubg_name, phone, is_verified, points, referrals, invited_by FROM users LIMIT 20")
     rows = c.fetchall()
     conn.close()
     if not rows:
         await update.message.reply_text("جدول کاربران خالی است.")
         return
-    lines = [f"ID:{r[0]} | نام:{r[1]} | امتیاز:{r[2]} | دعوت:{r[3]} | معرف:{r[4]}" for r in rows]
+    lines = [f"ID:{r[0]} | {r[1]} | Tel:{r[2]} | تایید:{r[3]} | امتیاز:{r[4]} | دعوت:{r[5]} | معرف:{r[6]}" for r in rows]
     await update.message.reply_text("\n".join(lines))
-
-
-async def reg_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await admin_input_handler(update, context):
-        return ConversationHandler.END
-    ok, result = validate_pubg_name(update.message.text)
-    if not ok:
-        await update.message.reply_text(result)
-        return REG_NAME
-    context.user_data["pubg_name"] = result
-    await update.message.reply_text("عالیه! حالا آیدی عددی پابجی خود را وارد کنید:")
-    return REG_PUBG_ID
-
-
-async def reg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ok, result = validate_pubg_id(update.message.text)
-    if not ok:
-        await update.message.reply_text(result)
-        return REG_PUBG_ID
-
-    tg_user = update.effective_user
-    uid = tg_user.id
-    name = context.user_data["pubg_name"]
-    update_user_pubg_profile(uid, name, result, tg_user.full_name or "کاربر")
-
-    await update.message.reply_text(
-        f"پروفایل با موفقیت ذخیره شد.\nنام اکانت: {name}\nآیدی عددی: {result}",
-        reply_markup=main_kb(),
-    )
-    return ConversationHandler.END
-
-
-async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_maintenance_and_join(update, context):
-        return ConversationHandler.END
-    await update.message.reply_text(
-        "نام جدید اکانت پابجی را وارد کنید:",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return REG_NAME
 
 
 async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
+    if not await require_verified(update, context):
+        return
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     ref_link = get_referral_link(uid)
     custom_banner = get_setting("banner_msg", "").strip()
     ref_pts = get_setting("ref_points", "1")
@@ -985,8 +1360,9 @@ async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def points_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
+    if not await require_verified(update, context):
+        return
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
     points = user[2]
     referrals = user[3]
@@ -1005,8 +1381,9 @@ async def points_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def free_rewards_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
+    if not await require_verified(update, context):
+        return
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
     uc_pts = get_setting("free_uc_60_pts", "26")
     chk_pts = get_setting("free_chk_1k_pts", "2")
@@ -1023,13 +1400,16 @@ async def free_rewards_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if not is_user_verified(update.effective_user.id):
+        await q.message.reply_text("ابتدا با /start احراز هویت را تکمیل کنید.", reply_markup=auth_choice_kb())
+        return
+
     key = q.data.replace("freereq_", "")
     item = FREE_REWARD_ITEMS.get(key)
     if not item:
         return
 
     uid = update.effective_user.id
-    ensure_user_exists(uid, update.effective_user.full_name or "کاربر")
     user = get_user(uid)
 
     needed = get_reward_points(key, item["points"])
@@ -1045,43 +1425,30 @@ async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         await q.message.reply_text("خطا در کسر امتیاز. دوباره تلاش کنید.")
         return
 
-    oid = create_order(
-        uid,
-        "جایزه رایگان امتیازی",
-        item["name"],
-        0,
-        user_card="",
-        points_used=needed,
-    )
-    kb = [
-        [
-            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_free_{oid}"),
-            InlineKeyboardButton("رد کردن", callback_data=f"reject_free_{oid}"),
-        ]
-    ]
-    pubg_info = f"{user[0] or 'بدون نام'} | آیدی پابجی: {user[1] or 'ثبت‌نشده'}"
+    oid = create_order(uid, "جایزه رایگان امتیازی", item["name"], 0, user_card="", points_used=needed)
+    kb = [[InlineKeyboardButton("ثبت کردن", callback_data=f"approve_free_{oid}"), InlineKeyboardButton("رد کردن", callback_data=f"reject_free_{oid}")]]
     await context.bot.send_message(
         chat_id=ADMIN_ID,
         text=(
             f"🎁 درخواست جایزه رایگان #{oid}\n"
             f"آیتم: {item['name']}\n"
             f"امتیاز کسرشده: {needed} امتیاز\n"
-            f"کاربر: {pubg_info}\n"
+            f"کاربر: {user[0]} | آیدی پابجی: {user[1]} | شماره: {user[5]}\n"
             f"آیدی تلگرام: {uid}\n"
             f"لطفاً آیتم را در بازی ارسال و ثبت کنید:"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
     )
     await q.message.reply_text(
-        f"✅ درخواست {item['name']} ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\n"
-        f"کد پیگیری: #{oid}"
+        f"✅ درخواست {item['name']} ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\nکد پیگیری: #{oid}"
     )
 
 
 async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
-    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
+    if not await require_verified(update, context):
+        return
     await update.message.reply_text(
         "لیست پک‌های یوسی (قیمت‌ها با احتساب سود پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(UC_ITEMS, "buy_"),
@@ -1091,7 +1458,8 @@ async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
-    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
+    if not await require_verified(update, context):
+        return
     await update.message.reply_text(
         "لیست خرید چیکن (مبنای هر 1K برابر 13,000 تومان + سود پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(CHICKEN_BUY_ITEMS, "buy_"),
@@ -1101,16 +1469,16 @@ async def chicken_buy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def buy_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if not is_user_verified(update.effective_user.id):
+        await q.message.reply_text("ابتدا با /start احراز هویت را تکمیل کنید.", reply_markup=auth_choice_kb())
+        return ConversationHandler.END
+
     key = q.data.replace("buy_", "")
     if key in UC_ITEMS:
         item, otype = UC_ITEMS[key], "خرید یوسی"
     else:
         item, otype = CHICKEN_BUY_ITEMS[key], "خرید چیکن"
-    context.user_data["pending_buy"] = {
-        "order_type": otype,
-        "item_name": item["name"],
-        "price": item["price"],
-    }
+    context.user_data["pending_buy"] = {"order_type": otype, "item_name": item["name"], "price": item["price"]}
     card_num = get_setting("admin_card", ADMIN_CARD)
     card_name = get_setting("admin_card_name", ADMIN_CARD_NAME)
     await q.message.reply_text(
@@ -1130,21 +1498,14 @@ async def receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = get_user(uid)
     p = context.user_data["pending_buy"]
     oid = create_order(uid, p["order_type"], p["item_name"], p["price"])
-    kb = [
-        [
-            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_buy_{oid}"),
-            InlineKeyboardButton("رد کردن", callback_data=f"reject_buy_{oid}"),
-        ]
-    ]
-    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
-    upid = user[1] if user and user[1] else "ثبت‌نشده"
+    kb = [[InlineKeyboardButton("ثبت کردن", callback_data=f"approve_buy_{oid}"), InlineKeyboardButton("رد کردن", callback_data=f"reject_buy_{oid}")]]
     await context.bot.send_photo(
         chat_id=ADMIN_ID,
         photo=update.message.photo[-1].file_id,
         caption=(
             f"سفارش #{oid} ({p['order_type']})\n"
             f"آیتم: {p['item_name']} - {p['price']:,} ت\n"
-            f"کاربر: {uname} ({upid})\n"
+            f"کاربر: {user[0]} ({user[1]}) | شماره: {user[5]}\n"
             f"آیدی تلگرام: {uid}"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
@@ -1156,7 +1517,8 @@ async def receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return
-    ensure_user_exists(update.effective_user.id, update.effective_user.full_name or "کاربر")
+    if not await require_verified(update, context):
+        return
     await update.message.reply_text(
         "لیست فروش چیکن به ما (مبنای هر 1K برابر 12,000 تومان + افزایش پله‌به‌پله):",
         reply_markup=build_two_col_keyboard(CHICKEN_SELL_ITEMS, "sell_"),
@@ -1166,14 +1528,13 @@ async def chicken_sell_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def sell_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if not is_user_verified(update.effective_user.id):
+        await q.message.reply_text("ابتدا با /start احراز هویت را تکمیل کنید.", reply_markup=auth_choice_kb())
+        return ConversationHandler.END
+
     item = CHICKEN_SELL_ITEMS[q.data.replace("sell_", "")]
-    context.user_data["pending_sell"] = {
-        "item_name": item["name"],
-        "price": item["price"],
-    }
-    await q.message.reply_text(
-        f"فروش {item['name']} ({item['price']:,} ت)\nشماره کارت خود را بفرستید:"
-    )
+    context.user_data["pending_sell"] = {"item_name": item["name"], "price": item["price"]}
+    await q.message.reply_text(f"فروش {item['name']} ({item['price']:,} ت)\nشماره کارت خود را بفرستید:")
     return SELL_CARD
 
 
@@ -1196,14 +1557,7 @@ async def sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = get_user(uid)
     p = context.user_data["pending_sell"]
     oid = create_order(uid, "فروش چیکن", p["item_name"], p["price"], p["user_card"])
-    kb = [
-        [
-            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_sell_{oid}"),
-            InlineKeyboardButton("رد کردن", callback_data=f"reject_sell_{oid}"),
-        ]
-    ]
-    uname = user[0] if user and user[0] else (update.effective_user.full_name or "کاربر")
-    upid = user[1] if user and user[1] else "ثبت‌نشده"
+    kb = [[InlineKeyboardButton("ثبت کردن", callback_data=f"approve_sell_{oid}"), InlineKeyboardButton("رد کردن", callback_data=f"reject_sell_{oid}")]]
     await context.bot.send_video(
         chat_id=ADMIN_ID,
         video=update.message.video.file_id,
@@ -1211,7 +1565,7 @@ async def sell_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"فروش چیکن #{oid}\n"
             f"آیتم: {p['item_name']} - {p['price']:,} ت\n"
             f"کارت: {p['user_card']}\n"
-            f"کاربر: {uname} ({upid})"
+            f"کاربر: {user[0]} ({user[1]}) | شماره: {user[5]}"
         ),
         reply_markup=InlineKeyboardMarkup(kb),
     )
@@ -1237,39 +1591,13 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "approve":
         set_status(oid, "approved")
         if ocat == "buy":
-            msg = (
-                f"سفارش شما ثبت شد.\n"
-                f"محصول: {item_name}\n"
-                f"مبلغ: {price:,} تومان\n"
-                f"تاریخ: {dt}\n"
-                f"کد پیگیری: #{oid}"
-            )
+            msg = f"سفارش شما ثبت شد.\nمحصول: {item_name}\nمبلغ: {price:,} تومان\nتاریخ: {dt}\nکد پیگیری: #{oid}"
         elif ocat == "free":
-            msg = (
-                f"جایزه رایگان شما ثبت و ارسال شد.\n"
-                f"آیتم: {item_name}\n"
-                f"امتیاز مصرف‌شده: {points_used}\n"
-                f"تاریخ: {dt}\n"
-                f"کد پیگیری: #{oid}"
-            )
+            msg = f"جایزه رایگان شما ثبت و ارسال شد.\nآیتم: {item_name}\nامتیاز مصرف‌شده: {points_used}\nتاریخ: {dt}\nکد پیگیری: #{oid}"
         elif ocat == "wd":
-            msg = (
-                f"مبلغ درآمدزایی به کارت شما واریز شد.\n"
-                f"مبلغ: {price:,} تومان\n"
-                f"شماره کارت: {user_card}\n"
-                f"امتیاز مصرف‌شده: {points_used}\n"
-                f"تاریخ: {dt}\n"
-                f"کد پیگیری: #{oid}"
-            )
+            msg = f"مبلغ درآمدزایی به کارت شما واریز شد.\nمبلغ: {price:,} تومان\nشماره کارت: {user_card}\nامتیاز مصرف‌شده: {points_used}\nتاریخ: {dt}\nکد پیگیری: #{oid}"
         else:
-            msg = (
-                f"مبلغ فروش چیکن واریز شد.\n"
-                f"آیتم: {item_name}\n"
-                f"مبلغ: {price:,} تومان\n"
-                f"کارت: {user_card}\n"
-                f"تاریخ: {dt}\n"
-                f"کد پیگیری: #{oid}"
-            )
+            msg = f"مبلغ فروش چیکن واریز شد.\nآیتم: {item_name}\nمبلغ: {price:,} تومان\nکارت: {user_card}\nتاریخ: {dt}\nکد پیگیری: #{oid}"
         await context.bot.send_message(chat_id=uid, text=msg)
         if q.message.photo or q.message.video:
             await q.edit_message_caption(caption=(q.message.caption or "") + f"\nتایید شد ({dt})")
@@ -1279,10 +1607,7 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_status(oid, "rejected")
         if ocat in ("free", "wd") and points_used > 0:
             refund_points(uid, points_used)
-            await context.bot.send_message(
-                chat_id=uid,
-                text=f"سفارش #{oid} رد شد و {points_used} امتیاز به حساب شما بازگشت داده شد.",
-            )
+            await context.bot.send_message(chat_id=uid, text=f"سفارش #{oid} رد شد و {points_used} امتیاز به حساب شما بازگشت داده شد.")
         else:
             await context.bot.send_message(chat_id=uid, text=f"سفارش #{oid} رد شد.")
         if q.message.photo or q.message.video:
@@ -1294,6 +1619,8 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return ConversationHandler.END
+    if not await require_verified(update, context):
+        return AUTH_CHOICE
     custom_sup = get_setting("support_msg", "").strip()
     prompt = custom_sup or "پیام پشتیبانی را بنویسید (یا /cancel):"
     await update.message.reply_text(prompt, reply_markup=ReplyKeyboardRemove())
@@ -1302,10 +1629,9 @@ async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def support_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"پشتیبانی از {u.full_name} ({u.id}):\n{update.message.text}",
-    )
+    user = get_user(u.id)
+    phone_txt = user[5] if user else ""
+    await context.bot.send_message(chat_id=ADMIN_ID, text=f"پشتیبانی از {u.full_name} ({u.id}) | {phone_txt}:\n{update.message.text}")
     await update.message.reply_text("پیام شما ارسال شد.", reply_markup=main_kb())
     return ConversationHandler.END
 
@@ -1313,7 +1639,8 @@ async def support_recv(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("adm_action", None)
     context.user_data.pop("pending_withdraw", None)
-    await update.message.reply_text("لغو شد.", reply_markup=main_kb())
+    kb = main_kb() if is_user_verified(update.effective_user.id) else auth_choice_kb()
+    await update.message.reply_text("لغو شد.", reply_markup=kb)
     return ConversationHandler.END
 
 
@@ -1324,6 +1651,8 @@ def main():
     conv_handler = ConversationHandler(
         entry_points=[
             CommandHandler("start", start),
+            MessageHandler(filters.Regex("^(ثبت‌نام و احراز هویت جدید|ورود به حساب قبلی \\(شماره و رمز\\))$"), auth_choice_handler),
+            MessageHandler(filters.Regex("^ورود به حساب دیگر$"), login_start),
             MessageHandler(filters.Regex("^پروفایل من / ویرایش$"), edit_profile),
             CallbackQueryHandler(buy_select, pattern="^buy_"),
             CallbackQueryHandler(sell_select, pattern="^sell_"),
@@ -1331,8 +1660,16 @@ def main():
             MessageHandler(filters.Regex("^پشتیبانی$"), support_start),
         ],
         states={
+            AUTH_CHOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, auth_choice_handler)],
+            REG_PHONE: [
+                MessageHandler(filters.CONTACT, reg_phone_recv),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, reg_phone_recv),
+            ],
             REG_NAME: [MessageHandler((filters.TEXT | filters.PHOTO | filters.VIDEO) & ~filters.COMMAND, reg_name)],
             REG_PUBG_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_id)],
+            REG_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_password)],
+            LOGIN_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone_recv)],
+            LOGIN_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_password_recv)],
             WAITING_RECEIPT: [MessageHandler(filters.PHOTO, receipt_photo)],
             SELL_CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, sell_card)],
             SELL_VIDEO: [MessageHandler(filters.VIDEO, sell_video)],
@@ -1344,6 +1681,7 @@ def main():
 
     app.add_handler(conv_handler)
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("backup_db", backup_db_cmd))
     app.add_handler(CommandHandler("debug_ref", debug_ref))
     app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
