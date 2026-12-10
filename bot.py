@@ -8,6 +8,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    WebAppInfo,
 )
 from telegram.ext import (
     Application,
@@ -19,8 +20,10 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8"
+BOT_TOKEN = "8674486570:AAEM0zUhM7xNcMRCQ6pK-Yu2Ae22TsUCK1w"
+BOT_USERNAME = "Cases_Ai_1_bot"  # یوزرنیم ربات بدون @ (در صورت تغییر، اینجا را به‌روز کن)
 ADMIN_ID = 8218445560
+MINI_APP_URL = "https://example.com/kases-miniapp"  # آدرس مینی‌اپ خودت را اینجا قرار بده
 
 ADMIN_CARD = "6277601368307607"
 ADMIN_CARD_NAME = "امینی"
@@ -59,14 +62,23 @@ CHICKEN_BUY_ITEMS = {
 
 # لیست فروش چیکن به ما توسط کاربر (مبنای هر 1K = 12,000 تومان + افزایش پله‌به‌پله تا 300K)
 CHICKEN_SELL_ITEMS = {
-    "cs_1k": {"name": "1K Chicken", "price": 12000},                 # 12,000
-    "cs_15k": {"name": "15K Chicken", "price": 180000 + 5000},       # 185,000
-    "cs_35k": {"name": "35K Chicken", "price": 420000},              # 420,000
-    "cs_60k": {"name": "60K Chicken", "price": 720000 + 15000},      # 735,000
-    "cs_100k": {"name": "100K Chicken", "price": 1200000 + 30000},   # 1,230,000
-    "cs_150k": {"name": "150K Chicken", "price": 1800000 + 50000},   # 1,850,000
-    "cs_220k": {"name": "220K Chicken", "price": 2640000 + 80000},   # 2,720,000
-    "cs_300k": {"name": "300K Chicken", "price": 3600000 + 120000},  # 3,720,000
+    "cs_1k": {"name": "1K Chicken", "price": 12000},
+    "cs_15k": {"name": "15K Chicken", "price": 180000 + 5000},
+    "cs_35k": {"name": "35K Chicken", "price": 420000},
+    "cs_60k": {"name": "60K Chicken", "price": 720000 + 15000},
+    "cs_100k": {"name": "100K Chicken", "price": 1200000 + 30000},
+    "cs_150k": {"name": "150K Chicken", "price": 1800000 + 50000},
+    "cs_220k": {"name": "220K Chicken", "price": 2640000 + 80000},
+    "cs_300k": {"name": "300K Chicken", "price": 3600000 + 120000},
+}
+
+# لیست یوسی و چیکن رایگان (60 UC = 26 امتیاز، هر 1K چیکن = 2 امتیاز)
+FREE_REWARD_ITEMS = {
+    "free_uc_60": {"name": "60 UC رایگان", "points": 26},
+    "free_chk_1k": {"name": "1K Chicken رایگان", "points": 2},
+    "free_chk_5k": {"name": "5K Chicken رایگان", "points": 10},
+    "free_chk_10k": {"name": "10K Chicken رایگان", "points": 20},
+    "free_chk_15k": {"name": "15K Chicken رایگان", "points": 30},
 }
 
 REG_NAME, REG_PUBG_ID, WAITING_RECEIPT, SELL_CARD, SELL_VIDEO, SUPPORT_MSG = range(6)
@@ -107,18 +119,46 @@ def build_two_col_keyboard(items: dict, prefix: str):
     return InlineKeyboardMarkup(rows)
 
 
+def build_free_rewards_keyboard():
+    buttons = [
+        InlineKeyboardButton(
+            f"{v['name']} ({v['points']} امتیاز)", callback_data=f"freereq_{k}"
+        )
+        for k, v in FREE_REWARD_ITEMS.items()
+    ]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(rows)
+
+
 def init_db():
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
     c.execute(
         "CREATE TABLE IF NOT EXISTS users ("
-        "user_id INTEGER PRIMARY KEY, pubg_name TEXT, pubg_id TEXT)"
+        "user_id INTEGER PRIMARY KEY, pubg_name TEXT, pubg_id TEXT, "
+        "points INTEGER DEFAULT 0, referrals INTEGER DEFAULT 0, invited_by INTEGER)"
     )
+    # مهاجرت ایمن ستون‌های امتیازی اگر جدول قدیمی وجود داشت
+    c.execute("PRAGMA table_info(users)")
+    existing_cols = {col[1] for col in c.fetchall()}
+    if "points" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0")
+    if "referrals" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN referrals INTEGER DEFAULT 0")
+    if "invited_by" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN invited_by INTEGER")
+
     c.execute(
         "CREATE TABLE IF NOT EXISTS orders ("
         "order_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, "
-        "order_type TEXT, item_name TEXT, price INTEGER, user_card TEXT, status TEXT)"
+        "order_type TEXT, item_name TEXT, price INTEGER, user_card TEXT, status TEXT, "
+        "points_used INTEGER DEFAULT 0)"
     )
+    c.execute("PRAGMA table_info(orders)")
+    order_cols = {col[1] for col in c.fetchall()}
+    if "points_used" not in order_cols:
+        c.execute("ALTER TABLE orders ADD COLUMN points_used INTEGER DEFAULT 0")
+
     conn.commit()
     conn.close()
 
@@ -126,30 +166,95 @@ def init_db():
 def get_user(user_id):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
-    c.execute("SELECT pubg_name, pubg_id FROM users WHERE user_id = ?", (user_id,))
+    c.execute(
+        "SELECT pubg_name, pubg_id, COALESCE(points, 0), COALESCE(referrals, 0), invited_by "
+        "FROM users WHERE user_id = ?",
+        (user_id,),
+    )
     row = c.fetchone()
     conn.close()
     return row
 
 
-def save_user(user_id, pubg_name, pubg_id):
+def save_user(user_id, pubg_name, pubg_id, invited_by=None):
+    conn = sqlite3.connect("kases_bot.db")
+    c = conn.cursor()
+    existing = get_user(user_id)
+    if existing:
+        final_inviter = existing[4] if existing[4] is not None else invited_by
+        c.execute(
+            "UPDATE users SET pubg_name = ?, pubg_id = ?, invited_by = ? WHERE user_id = ?",
+            (pubg_name, pubg_id, final_inviter, user_id),
+        )
+        conn.commit()
+        conn.close()
+        return False
+    c.execute(
+        "INSERT INTO users (user_id, pubg_name, pubg_id, points, referrals, invited_by) "
+        "VALUES (?, ?, ?, 0, 0, ?)",
+        (user_id, pubg_name, pubg_id, invited_by),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def award_referral_point(inviter_id: int, new_user_id: int):
+    if not inviter_id or inviter_id == new_user_id:
+        return False
+    conn = sqlite3.connect("kases_bot.db")
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM users WHERE user_id = ?", (inviter_id,))
+    if not c.fetchone():
+        conn.close()
+        return False
+    c.execute(
+        "UPDATE users SET points = COALESCE(points, 0) + 1, "
+        "referrals = COALESCE(referrals, 0) + 1 WHERE user_id = ?",
+        (inviter_id,),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def spend_points(user_id: int, amount: int) -> bool:
+    conn = sqlite3.connect("kases_bot.db")
+    c = conn.cursor()
+    c.execute("SELECT COALESCE(points, 0) FROM users WHERE user_id = ?", (user_id,))
+    row = c.fetchone()
+    if not row or row[0] < amount:
+        conn.close()
+        return False
+    c.execute(
+        "UPDATE users SET points = COALESCE(points, 0) - ? WHERE user_id = ?",
+        (amount, user_id),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def refund_points(user_id: int, amount: int):
+    if amount <= 0:
+        return
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
     c.execute(
-        "INSERT OR REPLACE INTO users (user_id, pubg_name, pubg_id) VALUES (?, ?, ?)",
-        (user_id, pubg_name, pubg_id),
+        "UPDATE users SET points = COALESCE(points, 0) + ? WHERE user_id = ?",
+        (amount, user_id),
     )
     conn.commit()
     conn.close()
 
 
-def create_order(user_id, order_type, item_name, price, user_card=""):
+def create_order(user_id, order_type, item_name, price, user_card="", points_used=0):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
     c.execute(
-        "INSERT INTO orders (user_id, order_type, item_name, price, user_card, status) "
-        "VALUES (?, ?, ?, ?, ?, 'pending')",
-        (user_id, order_type, item_name, price, user_card),
+        "INSERT INTO orders (user_id, order_type, item_name, price, user_card, status, points_used) "
+        "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+        (user_id, order_type, item_name, price, user_card, points_used),
     )
     oid = c.lastrowid
     conn.commit()
@@ -160,7 +265,11 @@ def create_order(user_id, order_type, item_name, price, user_card=""):
 def get_order(order_id):
     conn = sqlite3.connect("kases_bot.db")
     c = conn.cursor()
-    c.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,))
+    c.execute(
+        "SELECT order_id, user_id, order_type, item_name, price, user_card, status, "
+        "COALESCE(points_used, 0) FROM orders WHERE order_id = ?",
+        (order_id,),
+    )
     row = c.fetchone()
     conn.close()
     return row
@@ -178,11 +287,17 @@ def jalali_now():
     return jdatetime.datetime.now().strftime("%Y/%m/%d - %H:%M")
 
 
+def get_referral_link(user_id: int) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
+
+
 def main_kb():
     return ReplyKeyboardMarkup(
         [
             ["خرید یوسی", "خرید چیکن"],
-            ["فروش چیکن به ما"],
+            ["فروش چیکن به ما", "یوسی و چیکن رایگان"],
+            ["بنر تبلیغاتی", "موجودی امتیاز"],
+            ["مینی‌اپ هوشمند"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
         ],
         resize_keyboard=True,
@@ -190,6 +305,15 @@ def main_kb():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    for arg in args:
+        if arg.startswith("ref_"):
+            raw_id = arg.replace("ref_", "", 1)
+            if raw_id.isdigit():
+                inviter_id = int(raw_id)
+                if inviter_id != update.effective_user.id:
+                    context.user_data["pending_inviter"] = inviter_id
+
     user = get_user(update.effective_user.id)
     if user:
         await update.message.reply_text(
@@ -197,6 +321,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_kb(),
         )
         return ConversationHandler.END
+
     await update.message.reply_text(
         "سلام! به ربات کاسس خوش آمدید.\nلطفاً نام اکانت پابجی خود را وارد کنید:",
         reply_markup=ReplyKeyboardRemove(),
@@ -219,8 +344,25 @@ async def reg_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ok:
         await update.message.reply_text(result)
         return REG_PUBG_ID
+
+    uid = update.effective_user.id
     name = context.user_data["pubg_name"]
-    save_user(update.effective_user.id, name, result)
+    inviter_id = context.user_data.pop("pending_inviter", None)
+    is_new_user = save_user(uid, name, result, invited_by=inviter_id)
+
+    if is_new_user and inviter_id:
+        if award_referral_point(inviter_id, uid):
+            try:
+                await context.bot.send_message(
+                    chat_id=inviter_id,
+                    text=(
+                        f"تبریک! کاربر {name} با لینک دعوت اختصاصی شما وارد ربات شد و ثبت‌نام کرد.\n"
+                        f"۱ امتیاز به موجودی شما اضافه شد."
+                    ),
+                )
+            except Exception:
+                pass
+
     await update.message.reply_text(
         f"ثبت‌نام با موفقیت انجام شد.\nنام اکانت: {name}\nآیدی عددی: {result}",
         reply_markup=main_kb(),
@@ -234,6 +376,135 @@ async def edit_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=ReplyKeyboardRemove(),
     )
     return REG_NAME
+
+
+async def referral_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not get_user(uid):
+        return await start(update, context)
+    ref_link = get_referral_link(uid)
+    banner_text = (
+        "🔥 فروشگاه هوشمند پابجی موبایل | کاسس (Cases) 🔥\n\n"
+        "💎 خرید و فروش چیکن با بهترین نرخ\n"
+        "⚡ خرید یوسی مطمئن و سریع\n"
+        "🎁 دریافت یوسی و چیکن رایگان با جمع‌آوری امتیاز!\n"
+        "• 60 UC رایگان = ۲۶ امتیاز\n"
+        "• هر 1K چیکن رایگان = ۲ امتیاز\n"
+        "• به ازای هر دعوت موفق = ۱ امتیاز\n\n"
+        f"🔗 لینک دعوت اختصاصی شما:\n{ref_link}"
+    )
+    await update.message.reply_text(banner_text, reply_markup=main_kb())
+
+
+async def points_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    user = get_user(uid)
+    if not user:
+        return await start(update, context)
+    points = user[2]
+    referrals = user[3]
+    ref_link = get_referral_link(uid)
+    await update.message.reply_text(
+        f"⭐ موجودی امتیاز شما: {points} امتیاز\n"
+        f"👥 تعداد دعوت‌های موفق: {referrals} نفر\n"
+        f"🎯 60 UC رایگان: ۲۶ امتیاز | هر 1K چیکن: ۲ امتیاز\n\n"
+        f"🔗 لینک دعوت شما:\n{ref_link}",
+        reply_markup=main_kb(),
+    )
+
+
+async def free_rewards_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    user = get_user(uid)
+    if not user:
+        return await start(update, context)
+    await update.message.reply_text(
+        f"🎁 بخش یوسی و چیکن رایگان\n"
+        f"⭐ امتیاز فعلی شما: {user[2]} امتیاز\n"
+        f"• 60 UC = ۲۶ امتیاز\n"
+        f"• هر 1K چیکن = ۲ امتیاز\n\n"
+        f"پک مورد نظر خود را انتخاب کنید تا سفارش برای ادمین ثبت شود:",
+        reply_markup=build_free_rewards_keyboard(),
+    )
+
+
+async def free_reward_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    key = q.data.replace("freereq_", "")
+    item = FREE_REWARD_ITEMS.get(key)
+    if not item:
+        return
+
+    uid = update.effective_user.id
+    user = get_user(uid)
+    if not user:
+        await q.message.reply_text("ابتدا با /start ثبت‌نام کنید.")
+        return
+
+    needed = item["points"]
+    if user[2] < needed:
+        await q.message.reply_text(
+            f"امتیاز شما کافی نیست!\n"
+            f"امتیاز مورد نیاز برای {item['name']}: {needed} امتیاز\n"
+            f"امتیاز فعلی شما: {user[2]} امتیاز"
+        )
+        return
+
+    if not spend_points(uid, needed):
+        await q.message.reply_text("خطا در کسر امتیاز. دوباره تلاش کنید.")
+        return
+
+    oid = create_order(
+        uid,
+        "جایزه رایگان امتیازی",
+        item["name"],
+        0,
+        user_card="",
+        points_used=needed,
+    )
+    kb = [
+        [
+            InlineKeyboardButton("ثبت کردن", callback_data=f"approve_free_{oid}"),
+            InlineKeyboardButton("رد کردن", callback_data=f"reject_free_{oid}"),
+        ]
+    ]
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=(
+            f"🎁 درخواست جایزه رایگان #{oid}\n"
+            f"آیتم: {item['name']}\n"
+            f"امتیاز کسرشده: {needed} امتیاز\n"
+            f"کاربر: {user[0]} | آیدی پابجی: {user[1]}\n"
+            f"آیدی تلگرام: {uid}\n"
+            f"لطفاً آیتم را در بازی ارسال و ثبت کنید:"
+        ),
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+    await q.message.reply_text(
+        f"✅ درخواست {item['name']} ({needed} امتیاز) ثبت شد و برای ادمین ارسال گردید.\n"
+        f"کد پیگیری: #{oid}"
+    )
+
+
+async def open_mini_app(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not get_user(update.effective_user.id):
+        return await start(update, context)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🚀 ورود به مینی‌اپ هوشمند کاسس",
+                    web_app=WebAppInfo(url=MINI_APP_URL),
+                )
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        "✨ مینی‌اپ هوشمند کاسس (Cases)\n"
+        "برای باز کردن محیط گرافیکی هوشمند، روی دکمه زیر بزنید:",
+        reply_markup=kb,
+    )
 
 
 async def uc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -375,7 +646,7 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     order = get_order(oid)
     if not order:
         return
-    _, uid, _, item_name, price, user_card, status = order
+    _, uid, _, item_name, price, user_card, status, points_used = order
     if status != "pending":
         return
     dt = jalali_now()
@@ -389,6 +660,14 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"تاریخ: {dt}\n"
                 f"کد پیگیری: #{oid}"
             )
+        elif ocat == "free":
+            msg = (
+                f"جایزه رایگان شما ثبت و ارسال شد.\n"
+                f"آیتم: {item_name}\n"
+                f"امتیاز مصرف‌شده: {points_used}\n"
+                f"تاریخ: {dt}\n"
+                f"کد پیگیری: #{oid}"
+            )
         else:
             msg = (
                 f"مبلغ فروش چیکن واریز شد.\n"
@@ -399,11 +678,24 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"کد پیگیری: #{oid}"
             )
         await context.bot.send_message(chat_id=uid, text=msg)
-        await q.edit_message_caption(caption=(q.message.caption or "") + f"\nتایید شد ({dt})")
+        if q.message.photo or q.message.video:
+            await q.edit_message_caption(caption=(q.message.caption or "") + f"\nتایید شد ({dt})")
+        else:
+            await q.edit_message_text(text=(q.message.text or "") + f"\n\n✅ تایید شد ({dt})")
     else:
         set_status(oid, "rejected")
-        await context.bot.send_message(chat_id=uid, text=f"سفارش #{oid} رد شد.")
-        await q.edit_message_caption(caption=(q.message.caption or "") + "\nرد شد")
+        if ocat == "free" and points_used > 0:
+            refund_points(uid, points_used)
+            await context.bot.send_message(
+                chat_id=uid,
+                text=f"سفارش #{oid} رد شد و {points_used} امتیاز به حساب شما بازگشت داده شد.",
+            )
+        else:
+            await context.bot.send_message(chat_id=uid, text=f"سفارش #{oid} رد شد.")
+        if q.message.photo or q.message.video:
+            await q.edit_message_caption(caption=(q.message.caption or "") + "\nرد شد")
+        else:
+            await q.edit_message_text(text=(q.message.text or "") + "\n\n❌ رد شد")
 
 
 async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -456,6 +748,11 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
     app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
+    app.add_handler(MessageHandler(filters.Regex("^یوسی و چیکن رایگان$"), free_rewards_menu))
+    app.add_handler(MessageHandler(filters.Regex("^بنر تبلیغاتی$"), referral_banner))
+    app.add_handler(MessageHandler(filters.Regex("^موجودی امتیاز$"), points_balance))
+    app.add_handler(MessageHandler(filters.Regex("^مینی‌اپ هوشمند$"), open_mini_app))
+    app.add_handler(CallbackQueryHandler(free_reward_request, pattern="^freereq_"))
     app.add_handler(CallbackQueryHandler(admin_decision, pattern="^(approve|reject)_"))
 
     print("ربات کاسس روشن شد...", flush=True)
