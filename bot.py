@@ -26,6 +26,7 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "CASES_US_BOT")
+MINI_APP_URL = os.getenv("MINI_APP_URL", "https://t.me/CASES_US_BOT/Cases_bot_app")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8218445560"))
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -62,7 +63,6 @@ UC_ITEMS = {
     "uc_8100": {"name": "8100 UC", "price": 29260000 + 950000},
     "uc_16200": {"name": "16200 UC", "price": 58520000 + 1800000},
 }
-
 
 CHICKEN_BUY_ITEMS = {
     "cb_1k": {"name": "1K Chicken", "price": 13000 + 2000},
@@ -630,8 +630,15 @@ def main_kb():
             ["بنر تبلیغاتی", "موجودی امتیاز"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
             ["درآمدزایی", "ورود به حساب دیگر"],
+            ["مینی اپ"],
         ],
         resize_keyboard=True,
+    )
+
+
+def mini_app_kb():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🚀 باز کردن مینی اپ", url=MINI_APP_URL)]]
     )
 
 
@@ -741,6 +748,48 @@ async def require_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif update.callback_query:
         await update.callback_query.answer("ابتدا با /start ثبت‌نام یا ورود کنید.", show_alert=True)
     return False
+
+
+async def mini_app_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_maintenance_and_join(update, context):
+        return
+    if not await require_verified(update, context):
+        return
+    await update.message.reply_text(
+        "📱 برای ورود به مینی‌اپ کاسس روی دکمه زیر بزنید:",
+        reply_markup=mini_app_kb(),
+    )
+
+
+async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not msg.web_app_data:
+        return
+    uid = update.effective_user.id
+    raw = msg.web_app_data.data
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = {"raw": raw}
+
+    dtype = data.get("type", "webapp_event")
+    if dtype == "referral_check":
+        user = get_user(uid)
+        pts = user[2] if user else 0
+        refs = user[3] if user else 0
+        await msg.reply_text(
+            f"⭐ موجودی امتیاز شما در ربات: {pts} امتیاز\n"
+            f"👥 دعوت‌های موفق: {refs} نفر\n"
+            f"🔗 لینک دعوت شما:\n{get_referral_link(uid)}",
+            reply_markup=main_kb(),
+        )
+        return
+
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=f"🌐 داده دریافتی از مینی‌اپ ({uid}):\n{json.dumps(data, ensure_ascii=False, indent=2)}",
+    )
+    await msg.reply_text("✅ اطلاعات شما از مینی‌اپ دریافت و ثبت شد.", reply_markup=main_kb())
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1709,6 +1758,8 @@ def main():
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("backup_db", backup_db_cmd))
     app.add_handler(CommandHandler("debug_ref", debug_ref))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, webapp_data_handler))
+    app.add_handler(MessageHandler(filters.Regex("^مینی اپ$"), mini_app_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
     app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
