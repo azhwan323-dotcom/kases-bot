@@ -26,7 +26,6 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8674486570:AAFk14aI21wqOFJrbiiGKdOYLCc22OgKvI8")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "CASES_US_BOT")
-MINI_APP_URL = os.getenv("MINI_APP_URL", "https://t.me/CASES_US_BOT/Cases_bot_app")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8218445560"))
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -157,6 +156,8 @@ class DBCursor:
         if "INSERT INTO settings" in sql and "ON CONFLICT" not in sql:
             sql += " ON CONFLICT (key) DO NOTHING"
         if "INSERT INTO users" in sql and "ON CONFLICT" not in sql:
+            sql += " ON CONFLICT (user_id) DO NOTHING"
+        if "INSERT INTO started_users" in sql and "ON CONFLICT" not in sql:
             sql += " ON CONFLICT (user_id) DO NOTHING"
         return sql
 
@@ -291,6 +292,11 @@ def init_db():
                 c.execute(ddl)
 
     c.execute(
+        "CREATE TABLE IF NOT EXISTS started_users ("
+        "user_id BIGINT PRIMARY KEY, start_count INTEGER DEFAULT 1, last_start TEXT)"
+    )
+
+    c.execute(
         f"CREATE TABLE IF NOT EXISTS orders ("
         f"order_id {pk}, user_id BIGINT, "
         f"order_type TEXT, item_name TEXT, price BIGINT, user_card TEXT, status TEXT, "
@@ -314,6 +320,7 @@ def init_db():
         "banner_msg": "",
         "support_msg": "",
         "total_merged_accounts": "0",
+        "total_starts": "0",
     }
     for k, v in defaults.items():
         c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -359,6 +366,53 @@ def set_setting(key: str, value: str):
         c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
     conn.commit()
     conn.close()
+
+
+def record_start_event(user_id: int):
+    now_str = jalali_now()
+    conn = DBConnection()
+    c = conn.cursor()
+
+    c.execute("SELECT value FROM settings WHERE key = 'total_starts'")
+    row = c.fetchone()
+    cur_starts = int(row[0]) if row and str(row[0]).isdigit() else 0
+    nxt_starts = str(cur_starts + 1)
+    if conn.is_pg:
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES ('total_starts', ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            (nxt_starts,),
+        )
+    else:
+        c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('total_starts', ?)", (nxt_starts,))
+
+    c.execute("SELECT start_count FROM started_users WHERE user_id = ?", (user_id,))
+    u_row = c.fetchone()
+    if u_row:
+        c.execute(
+            "UPDATE started_users SET start_count = COALESCE(start_count, 0) + 1, last_start = ? WHERE user_id = ?",
+            (now_str, user_id),
+        )
+    else:
+        c.execute(
+            "INSERT INTO started_users (user_id, start_count, last_start) VALUES (?, 1, ?)",
+            (user_id, now_str),
+        )
+
+    conn.commit()
+    conn.close()
+
+
+def get_start_stats():
+    conn = DBConnection()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*), COALESCE(SUM(start_count), 0) FROM started_users")
+    unique_starts, sum_starts = c.fetchone()
+    c.execute("SELECT value FROM settings WHERE key = 'total_starts'")
+    row = c.fetchone()
+    total_starts = int(row[0]) if row and str(row[0]).isdigit() else int(sum_starts or 0)
+    conn.close()
+    return max(total_starts, int(sum_starts or 0)), int(unique_starts or 0)
 
 
 def increment_merged_counter():
@@ -630,15 +684,8 @@ def main_kb():
             ["بنر تبلیغاتی", "موجودی امتیاز"],
             ["پروفایل من / ویرایش", "پشتیبانی"],
             ["درآمدزایی", "ورود به حساب دیگر"],
-            ["مینی اپ"],
         ],
         resize_keyboard=True,
-    )
-
-
-def mini_app_kb():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🚀 باز کردن مینی اپ", url=MINI_APP_URL)]]
     )
 
 
@@ -695,13 +742,20 @@ async def backup_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     c = conn.cursor()
     c.execute("SELECT user_id, pubg_name, pubg_id, phone, is_verified, points, referrals, invited_by FROM users")
     users = c.fetchall()
+    c.execute("SELECT user_id, start_count, last_start FROM started_users")
+    started_users = c.fetchall()
     c.execute("SELECT order_id, user_id, order_type, item_name, price, user_card, status, points_used FROM orders")
     orders = c.fetchall()
     c.execute("SELECT key, value FROM settings")
     settings = c.fetchall()
     conn.close()
 
-    payload = {"users": users, "orders": orders, "settings": settings}
+    payload = {
+        "users": users,
+        "started_users": started_users,
+        "orders": orders,
+        "settings": settings,
+    }
     tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
     json.dump(payload, tmp, ensure_ascii=False, indent=2)
     tmp.close()
@@ -711,6 +765,17 @@ async def backup_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         if os.path.exists(tmp.name):
             os.remove(tmp.name)
+
+
+async def starts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    total_starts, unique_starts = get_start_stats()
+    await update.message.reply_text(
+        f"📊 آمار استارت‌های ربات:\n"
+        f"• کل دفعات استارت: {total_starts}\n"
+        f"• کاربران یکتای استارت‌زده: {unique_starts}"
+    )
 
 
 async def check_maintenance_and_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -750,53 +815,13 @@ async def require_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return False
 
 
-async def mini_app_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_maintenance_and_join(update, context):
-        return
-    if not await require_verified(update, context):
-        return
-    await update.message.reply_text(
-        "📱 برای ورود به مینی‌اپ کاسس روی دکمه زیر بزنید:",
-        reply_markup=mini_app_kb(),
-    )
-
-
-async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if not msg or not msg.web_app_data:
-        return
-    uid = update.effective_user.id
-    raw = msg.web_app_data.data
-    try:
-        data = json.loads(raw)
-    except Exception:
-        data = {"raw": raw}
-
-    dtype = data.get("type", "webapp_event")
-    if dtype == "referral_check":
-        user = get_user(uid)
-        pts = user[2] if user else 0
-        refs = user[3] if user else 0
-        await msg.reply_text(
-            f"⭐ موجودی امتیاز شما در ربات: {pts} امتیاز\n"
-            f"👥 دعوت‌های موفق: {refs} نفر\n"
-            f"🔗 لینک دعوت شما:\n{get_referral_link(uid)}",
-            reply_markup=main_kb(),
-        )
-        return
-
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"🌐 داده دریافتی از مینی‌اپ ({uid}):\n{json.dumps(data, ensure_ascii=False, indent=2)}",
-    )
-    await msg.reply_text("✅ اطلاعات شما از مینی‌اپ دریافت و ثبت شد.", reply_markup=main_kb())
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_maintenance_and_join(update, context):
         return ConversationHandler.END
 
     uid = update.effective_user.id
+    record_start_event(uid)
+
     for arg in (context.args or []):
         if arg.startswith("ref_"):
             raw_id = arg.replace("ref_", "", 1)
@@ -1144,7 +1169,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     mode = "PostgreSQL (پایدار)" if USE_POSTGRES else f"SQLite ({DB_PATH})"
     await update.message.reply_text(
-        f"🛠 پنل مدیریت ۳۰ گزینه‌ای کاسس:\nدیتابیس: {mode}\nبک‌آپ: /backup_db",
+        f"🛠 پنل مدیریت ۳۰ گزینه‌ای کاسس:\nدیتابیس: {mode}\nبک‌آپ: /backup_db | آمار استارت: /starts",
         reply_markup=admin_panel_kb(1),
     )
 
@@ -1176,7 +1201,10 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         u_cnt, v_cnt, pts, refs = c.fetchone()
         merged = int(get_setting("total_merged_accounts", "0") or "0")
         conn.close()
+        total_starts, unique_starts = get_start_stats()
         await q.message.reply_text(
+            f"🚀 کل استارت‌ها: {total_starts}\n"
+            f"🙋 کاربران یکتای استارت‌زده: {unique_starts}\n"
             f"👥 کل ردیف‌های کاربران: {u_cnt}\n"
             f"✅ کاربران تاییدشده: {v_cnt}\n"
             f"🔄 ادغام/انتقال حساب: {merged}\n"
@@ -1756,10 +1784,9 @@ def main():
 
     app.add_handler(conv_handler)
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("starts", starts_cmd))
     app.add_handler(CommandHandler("backup_db", backup_db_cmd))
     app.add_handler(CommandHandler("debug_ref", debug_ref))
-    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, webapp_data_handler))
-    app.add_handler(MessageHandler(filters.Regex("^مینی اپ$"), mini_app_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید یوسی$"), uc_menu))
     app.add_handler(MessageHandler(filters.Regex("^خرید چیکن$"), chicken_buy_menu))
     app.add_handler(MessageHandler(filters.Regex("^فروش چیکن به ما$"), chicken_sell_menu))
