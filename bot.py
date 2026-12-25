@@ -85,6 +85,7 @@ CHICKEN_SELL_ITEMS = {
 }
 
 FREE_REWARD_ITEMS = {
+    "free_uc_10": {"name": "10 UC رایگان", "points": 6},
     "free_uc_60": {"name": "60 UC رایگان", "points": 26},
     "free_chk_1k": {"name": "1K Chicken رایگان", "points": 2},
     "free_chk_5k": {"name": "5K Chicken رایگان", "points": 10},
